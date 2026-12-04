@@ -1,0 +1,234 @@
+/**
+ * QuestionFlow Companion — background (Chrome MV3 service worker, Firefox event page).
+ *
+ * The extension has exactly two jobs:
+ *   1. carry a question from the QuestionFlow tab to the ChatGPT tab;
+ *   2. report whether both tabs exist so the website can show its status.
+ *
+ * Chat content is never read: `content/chatgpt.js` only writes into the
+ * composer. There is no server, no API key and no history.
+ */
+
+const api = globalThis.browser ?? globalThis.chrome
+
+const SITE_PATTERNS = ["http://localhost/*", "http://127.0.0.1/*"]
+const CHATGPT_PATTERNS = ["https://chatgpt.com/*", "https://chat.openai.com/*"]
+const SITE_SCRIPT = "content/site-bridge.js"
+const CHAT_SCRIPT = "content/chatgpt.js"
+const STATE_KEY = "qfSiteState"
+const BADGE_COLOR = "#BE185D"
+
+function version() {
+  try {
+    return api.runtime.getManifest().version
+  } catch {
+    return ""
+  }
+}
+
+function mostRecent(tabs) {
+  return (
+    (tabs || [])
+      .filter((tab) => typeof tab.id === "number")
+      .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0] || null
+  )
+}
+
+async function findTab(patterns) {
+  try {
+    return mostRecent(await api.tabs.query({ url: patterns }))
+  } catch {
+    return null
+  }
+}
+
+/** Content scripts survive most reloads, but repair them after an extension reload. */
+async function ensureChatScript(tab) {
+  if (!tab || typeof tab.id !== "number") return false
+  try {
+    const pong = await api.tabs.sendMessage(tab.id, { type: "QF_PING" })
+    if (pong && pong.ok) return true
+  } catch {
+    /* not injected yet */
+  }
+  try {
+    await api.scripting.executeScript({ target: { tabId: tab.id }, files: [CHAT_SCRIPT] })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function ensureSiteScript(tab) {
+  if (!tab || typeof tab.id !== "number") return false
+  try {
+    await api.scripting.executeScript({ target: { tabId: tab.id }, files: [SITE_SCRIPT] })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function bringToFront(tab) {
+  if (!tab || typeof tab.id !== "number") return
+  try {
+    await api.tabs.update(tab.id, { active: true })
+    if (typeof tab.windowId === "number") await api.windows.update(tab.windowId, { focused: true })
+  } catch {
+    /* window may be closing */
+  }
+}
+
+async function readState() {
+  try {
+    const stored = await api.storage.session.get(STATE_KEY)
+    return stored ? stored[STATE_KEY] || null : null
+  } catch {
+    try {
+      const stored = await api.storage.local.get(STATE_KEY)
+      return stored ? stored[STATE_KEY] || null : null
+    } catch {
+      return null
+    }
+  }
+}
+
+function paintBadge(state) {
+  try {
+    api.action.setBadgeBackgroundColor({ color: BADGE_COLOR })
+    const text = state && state.running && state.index ? String(state.index) : ""
+    api.action.setBadgeText({ text })
+  } catch {
+    /* no toolbar in this context */
+  }
+}
+
+async function saveState(state) {
+  try {
+    await api.storage.session.set({ [STATE_KEY]: state })
+  } catch {
+    try {
+      await api.storage.local.set({ [STATE_KEY]: state })
+    } catch {
+      /* storage unavailable */
+    }
+  }
+  paintBadge(state)
+}
+
+async function status() {
+  const chat = await findTab(CHATGPT_PATTERNS)
+  const ready = chat ? await ensureChatScript(chat) : false
+  return {
+    ok: true,
+    version: version(),
+    chatGptOpen: Boolean(chat),
+    chatGptTitle: chat && chat.title ? chat.title : "",
+    ready
+  }
+}
+
+async function fill(payload) {
+  const chat = await findTab(CHATGPT_PATTERNS)
+  if (!chat) return { ok: false, error: "no-chatgpt-tab" }
+  if (!(await ensureChatScript(chat))) return { ok: false, error: "chatgpt-unreachable" }
+
+  let result
+  try {
+    result = await api.tabs.sendMessage(chat.id, { type: "QF_FILL", payload })
+  } catch {
+    return { ok: false, error: "chatgpt-unreachable" }
+  }
+  if (result && result.ok) await bringToFront(chat)
+  return result || { ok: false, error: "no-response" }
+}
+
+async function sendCommand(command) {
+  const site = await findTab(SITE_PATTERNS)
+  if (!site) return { ok: false, error: "no-site-tab" }
+  if (!(await ensureSiteScript(site))) return { ok: false, error: "site-unreachable" }
+  try {
+    await api.tabs.sendMessage(site.id, { type: "QF_COMMAND", command })
+    return { ok: true }
+  } catch {
+    return { ok: false, error: "site-unreachable" }
+  }
+}
+
+async function popupStatus() {
+  const site = await findTab(SITE_PATTERNS)
+  const chat = await findTab(CHATGPT_PATTERNS)
+  return {
+    ok: true,
+    version: version(),
+    siteOpen: Boolean(site),
+    chatGptOpen: Boolean(chat),
+    chatGptTitle: chat && chat.title ? chat.title : "",
+    state: await readState()
+  }
+}
+
+async function openSite() {
+  const site = await findTab(SITE_PATTERNS)
+  if (site) {
+    await bringToFront(site)
+    return { ok: true, focused: true }
+  }
+  try {
+    await api.tabs.create({ url: "http://127.0.0.1:5173/" })
+    return { ok: true, created: true }
+  } catch {
+    return { ok: false, error: "could-not-open" }
+  }
+}
+
+api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message.type !== "string") return
+  if (!message.type.startsWith("QF_")) return
+
+  const respond = (promise) => {
+    promise
+      .then((result) => sendResponse(result))
+      .catch((error) =>
+        sendResponse({ ok: false, error: (error && error.message) || "extension-error" })
+      )
+  }
+
+  switch (message.type) {
+    case "QF_STATUS":
+      respond(status())
+      return true
+    case "QF_FILL":
+      respond(fill(message.payload || {}))
+      return true
+    case "QF_FOCUS":
+      respond(
+        findTab(CHATGPT_PATTERNS).then((tab) =>
+          tab ? (bringToFront(tab), { ok: true }) : { ok: false, error: "no-chatgpt-tab" }
+        )
+      )
+      return true
+    case "QF_SITE_STATE":
+      respond(saveState(message.state || null).then(() => ({ ok: true })))
+      return true
+    case "QF_POPUP_STATUS":
+      respond(popupStatus())
+      return true
+    case "QF_COMMAND":
+      respond(sendCommand(String(message.command || "")))
+      return true
+    case "QF_OPEN_SITE":
+      respond(openSite())
+      return true
+    default:
+      return
+  }
+})
+
+api.runtime.onInstalled.addListener(() => {
+  paintBadge(null)
+})
+
+api.runtime.onStartup.addListener(() => {
+  paintBadge(null)
+})

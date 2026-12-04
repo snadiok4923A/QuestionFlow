@@ -1,0 +1,162 @@
+/**
+ * QuestionFlow website ↔ browser extension bridge.
+ *
+ * `extension/content/site-bridge.js` runs as a content script on this origin.
+ * Communication is plain `window.postMessage` in both directions:
+ *
+ *   page → extension   { source: 'questionflow:request', id, action, payload }
+ *   extension → page   { source: 'questionflow:response', id, data }
+ *   extension → page   { source: 'questionflow:ready', version }
+ *   page → extension   { source: 'questionflow:state', state }
+ *
+ * No server, no injected scripts and no ChatGPT page data passes through here:
+ * the extension only receives the prompt text to place in the composer.
+ */
+
+export type ExtensionConnection = 'checking' | 'missing' | 'connected'
+
+export interface ExtensionInfo {
+  connection: ExtensionConnection
+  version?: string
+  chatGptOpen: boolean
+  chatGptReady: boolean
+  chatGptTitle?: string
+  detail?: string
+}
+
+export interface FillRequest {
+  questionId: string
+  questionText: string
+  prompt: string
+  index: number
+  total: number
+  force?: boolean
+}
+
+export interface FillResult {
+  ok: boolean
+  duplicate?: boolean
+  error?: string
+  missing?: boolean
+}
+
+export interface SiteState {
+  running: boolean
+  index: number
+  total: number
+  completed: number
+  question: string
+  questionId: string | null
+}
+
+const REQUEST = 'questionflow:request'
+const RESPONSE = 'questionflow:response'
+const READY = 'questionflow:ready'
+const STATE = 'questionflow:state'
+
+const STATUS_TIMEOUT_MS = 2500
+const FILL_TIMEOUT_MS = 8000
+
+let sequence = 0
+const pending = new Map<string, (value: unknown) => void>()
+let installed = false
+let listening = false
+
+function bindListener() {
+  if (listening || typeof window === 'undefined') return
+  listening = true
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return
+    const data = event.data as { source?: string; id?: string; data?: unknown } | null
+    if (!data || typeof data.source !== 'string') return
+
+    if (data.source === READY) {
+      installed = true
+      return
+    }
+    if (data.source !== RESPONSE || typeof data.id !== 'string') return
+    const settle = pending.get(data.id)
+    if (!settle) return
+    pending.delete(data.id)
+    settle(data.data ?? null)
+  })
+  if (document.documentElement.dataset.questionflowExtension === 'ready') installed = true
+}
+
+bindListener()
+
+function request<T>(action: string, payload?: unknown, timeoutMs = STATUS_TIMEOUT_MS): Promise<T | null> {
+  if (typeof window === 'undefined') return Promise.resolve(null)
+  const id = `qf-${Date.now()}-${++sequence}`
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      pending.delete(id)
+      resolve(null)
+    }, timeoutMs)
+    pending.set(id, (value) => {
+      window.clearTimeout(timer)
+      resolve(value as T)
+    })
+    try {
+      window.postMessage({ source: REQUEST, id, action, payload }, window.location.origin)
+    } catch {
+      pending.delete(id)
+      window.clearTimeout(timer)
+      resolve(null)
+    }
+  })
+}
+
+/** True when the content script has announced itself on this page. */
+export function extensionInstalled(): boolean {
+  if (typeof document === 'undefined') return false
+  return installed || document.documentElement.dataset.questionflowExtension === 'ready'
+}
+
+export async function fetchExtensionStatus(): Promise<ExtensionInfo> {
+  if (!extensionInstalled()) {
+    return { connection: 'missing', chatGptOpen: false, chatGptReady: false }
+  }
+  const result = await request<{
+    ok?: boolean
+    version?: string
+    chatGptOpen?: boolean
+    ready?: boolean
+    chatGptTitle?: string
+    detail?: string
+  }>('status')
+  if (!result) {
+    return { connection: 'missing', chatGptOpen: false, chatGptReady: false }
+  }
+  return {
+    connection: 'connected',
+    version: result.version,
+    chatGptOpen: Boolean(result.chatGptOpen),
+    chatGptReady: Boolean(result.ready),
+    chatGptTitle: result.chatGptTitle,
+    detail: result.detail,
+  }
+}
+
+export async function fillWithExtension(payload: FillRequest): Promise<FillResult> {
+  if (!extensionInstalled()) return { ok: false, missing: true, error: 'extension-missing' }
+  const result = await request<FillResult>('fill', payload, FILL_TIMEOUT_MS)
+  if (!result) return { ok: false, missing: true, error: 'extension-unreachable' }
+  return result
+}
+
+export async function focusChatGpt(): Promise<boolean> {
+  if (!extensionInstalled()) return false
+  const result = await request<{ ok?: boolean }>('focus')
+  return Boolean(result?.ok)
+}
+
+/** Shares the queue position with the extension popup and toolbar badge. */
+export function postSiteState(state: SiteState): void {
+  if (!extensionInstalled()) return
+  try {
+    window.postMessage({ source: STATE, state }, window.location.origin)
+  } catch {
+    // The page is navigating away; the next state push will catch up.
+  }
+}

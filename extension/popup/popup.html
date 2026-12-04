@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>QuestionFlow Companion</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M4 6h11M4 12h11M4 18h7" />
+            <path d="M17 15l2.5 2.5L23 13" />
+          </svg>
+        </span>
+        <div>
+          <h1>QuestionFlow</h1>
+          <p class="sub" id="versionLine">ChatGPT companion</p>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="status" aria-label="Connection status">
+        <div class="row">
+          <span class="label">QuestionFlow tab</span>
+          <span class="value"><span id="siteDot" class="dot off"></span><span id="siteText">Checking…</span></span>
+        </div>
+        <div class="row">
+          <span class="label">ChatGPT tab</span>
+          <span class="value"><span id="chatDot" class="dot off"></span><span id="chatText">Checking…</span></span>
+        </div>
+      </section>
+
+      <section class="queue" aria-label="Current question">
+        <p class="eyebrow">Current question</p>
+        <p class="queue-line" id="queueLine">No queue</p>
+        <p class="question" id="questionText">Open QuestionFlow and extract a document to begin.</p>
+      </section>
+
+      <section class="controls" aria-label="Queue controls">
+        <button id="startBtn" class="primary" type="button">Start</button>
+        <button id="nextBtn" type="button">Next</button>
+        <button id="pauseBtn" type="button">Pause</button>
+        <button id="resumeBtn" type="button">Resume</button>
+        <button id="stopBtn" class="danger" type="button">Stop</button>
+      </section>
+
+      <p class="hint" id="hint">
+        Start inserts the current question into ChatGPT. Send it there, then press Next to confirm.
+      </p>
+
+      <button id="openSite" class="link" type="button">Open QuestionFlow</button>
+    </main>
+
+    <footer><span id="statusLine">Ready.</span></footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

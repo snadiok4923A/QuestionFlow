@@ -1,0 +1,1212 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
+import {
+  DEFAULT_INSTRUCTIONS,
+  DEFAULT_SETTINGS,
+  type AppSettings,
+  type DocInfo,
+  type InstructionConfig,
+  type Question,
+  type QuestionStatus,
+  type Session,
+  type Toast,
+  type ViewId,
+} from '../types'
+import { loadSessions, saveFile, saveSessions, deleteSession as deleteSessionRow } from '../lib/db'
+import { applyTheme, loadSettings, saveSettings } from '../lib/settings'
+import { extractQuestions } from '../lib/extract/extract'
+import { findDuplicateGroups } from '../lib/extract/duplicates'
+import { parseFile, textToPages, type ParseProgress } from '../lib/document/parse'
+import { firstActionableId, nextSelectedId, previousSelectedId, queueProgress, selectedQuestions } from '../lib/queue/machine'
+import { buildQuestionPrompt } from '../lib/prompt'
+import {
+  fetchExtensionStatus,
+  fillWithExtension,
+  postSiteState,
+  type ExtensionInfo,
+} from '../lib/extension/bridge'
+
+interface ParseState {
+  busy: boolean
+  fileName: string
+  progress?: ParseProgress
+}
+
+interface AppState {
+  ready: boolean
+  sessions: Session[]
+  activeId: string | null
+  view: ViewId
+  settings: AppSettings
+  toasts: Toast[]
+  parse: ParseState | null
+  extracting: boolean
+  extension: ExtensionInfo
+}
+
+type Action =
+  | { type: 'hydrate'; sessions: Session[]; activeId: string | null; settings: AppSettings }
+  | { type: 'view'; view: ViewId }
+  | { type: 'toast'; toast: Toast }
+  | { type: 'dismiss'; id: string }
+  | { type: 'settings'; settings: AppSettings }
+  | { type: 'session:add'; session: Session; activate?: boolean }
+  | { type: 'session:patch'; id: string; patch: Partial<Session> }
+  | { type: 'session:remove'; id: string }
+  | { type: 'session:active'; id: string }
+  | { type: 'questions:set'; sessionId: string; questions: Question[] }
+  | { type: 'question:patch'; sessionId: string; id: string; patch: Partial<Question> }
+  | { type: 'question:append'; sessionId: string; id: string; chunk: string }
+  | { type: 'question:add'; sessionId: string; question: Question }
+  | { type: 'question:delete'; sessionId: string; ids: string[] }
+  | { type: 'question:replace'; sessionId: string; id: string; questions: Question[] }
+  | { type: 'question:reorder'; sessionId: string; from: number; to: number }
+  | { type: 'questions:selectAll'; sessionId: string; selected: boolean }
+  | { type: 'parse'; parse: ParseState | null }
+  | { type: 'extracting'; value: boolean }
+  | { type: 'extension'; info: ExtensionInfo }
+
+const now = () => new Date().toISOString()
+
+export function createSession(name: string, instructions: InstructionConfig = DEFAULT_INSTRUCTIONS): Session {
+  return {
+    id: crypto.randomUUID(),
+    name,
+    createdAt: now(),
+    updatedAt: now(),
+    questions: [],
+    instructions: { ...instructions },
+    running: false,
+  }
+}
+
+function withSession(state: AppState, id: string, update: (session: Session) => Session): AppState {
+  let changed = false
+  const sessions = state.sessions.map((session) => {
+    if (session.id !== id) return session
+    changed = true
+    return { ...update(session), updatedAt: now() }
+  })
+  return changed ? { ...state, sessions } : state
+}
+
+function reducer(state: AppState, action: Action): AppState {
+  switch (action.type) {
+    case 'hydrate':
+      return { ...state, ready: true, sessions: action.sessions, activeId: action.activeId, settings: action.settings }
+    case 'view':
+      return { ...state, view: action.view }
+    case 'toast':
+      return { ...state, toasts: [...state.toasts.slice(-3), action.toast] }
+    case 'dismiss':
+      return { ...state, toasts: state.toasts.filter((t) => t.id !== action.id) }
+    case 'settings':
+      return { ...state, settings: action.settings }
+    case 'session:add': {
+      const sessions = [action.session, ...state.sessions]
+      return {
+        ...state,
+        sessions,
+        activeId: action.activate === false ? state.activeId : action.session.id,
+      }
+    }
+    case 'session:patch':
+      return withSession(state, action.id, (session) => ({ ...session, ...action.patch }))
+    case 'session:remove': {
+      const sessions = state.sessions.filter((s) => s.id !== action.id)
+      const nextActive =
+        state.activeId === action.id ? sessions[0]?.id ?? null : state.activeId
+      return { ...state, sessions, activeId: nextActive, view: 'upload' }
+    }
+    case 'session:active':
+      return { ...state, activeId: action.id, view: 'upload' }
+    case 'questions:set':
+      return withSession(state, action.sessionId, (session) => ({
+        ...session,
+        questions: action.questions,
+        activeQuestionId: action.questions[0]?.id,
+      }))
+    case 'question:patch':
+      return withSession(state, action.sessionId, (session) => ({
+        ...session,
+        questions: session.questions.map((q) =>
+          q.id === action.id ? { ...q, ...action.patch, updatedAt: now() } : q,
+        ),
+      }))
+    case 'question:append':
+      return withSession(state, action.sessionId, (session) => ({
+        ...session,
+        questions: session.questions.map((q) =>
+          q.id === action.id ? { ...q, answer: q.answer + action.chunk, updatedAt: now() } : q,
+        ),
+      }))
+    case 'question:add':
+      return withSession(state, action.sessionId, (session) => ({
+        ...session,
+        questions: [...session.questions, action.question],
+        activeQuestionId: session.activeQuestionId ?? action.question.id,
+      }))
+    case 'question:delete':
+      return withSession(state, action.sessionId, (session) => {
+        const questions = session.questions.filter((q) => !action.ids.includes(q.id))
+        return {
+          ...session,
+          questions,
+          activeQuestionId: questions.some((q) => q.id === session.activeQuestionId)
+            ? session.activeQuestionId
+            : questions[0]?.id,
+        }
+      })
+    case 'question:replace':
+      return withSession(state, action.sessionId, (session) => {
+        const index = session.questions.findIndex((q) => q.id === action.id)
+        if (index === -1) return session
+        const questions = [...session.questions]
+        questions.splice(index, 1, ...action.questions)
+        return { ...session, questions, activeQuestionId: action.questions[0]?.id }
+      })
+    case 'question:reorder':
+      return withSession(state, action.sessionId, (session) => {
+        if (
+          action.from === action.to ||
+          action.from < 0 ||
+          action.to < 0 ||
+          action.from >= session.questions.length ||
+          action.to >= session.questions.length
+        ) {
+          return session
+        }
+        const questions = [...session.questions]
+        const [moved] = questions.splice(action.from, 1)
+        questions.splice(action.to, 0, moved)
+        return { ...session, questions }
+      })
+    case 'questions:selectAll':
+      return withSession(state, action.sessionId, (session) => ({
+        ...session,
+        questions: session.questions.map((q) => ({ ...q, selected: action.selected })),
+      }))
+    case 'parse':
+      return { ...state, parse: action.parse }
+    case 'extracting':
+      return { ...state, extracting: action.value }
+    case 'extension':
+      return { ...state, extension: action.info }
+    default:
+      return state
+  }
+}
+
+function toQuestions(extracted: ReturnType<typeof extractQuestions>): Question[] {
+  return extracted.map((item) => ({
+    id: crypto.randomUUID(),
+    text: item.text,
+    number: item.number,
+    page: item.page,
+    marks: item.marks,
+    status: 'pending' as QuestionStatus,
+    selected: true,
+    answer: '',
+    confidence: item.confidence,
+    needsReview: item.needsReview,
+    reviewReason: item.reviewReason,
+    subCount: item.subCount,
+  }))
+}
+
+export interface AppContextValue {
+  state: AppState
+  session: Session | null
+  progress: ReturnType<typeof queueProgress>
+  queue: Question[]
+  activeQuestion: Question | null
+  setView: (view: ViewId) => void
+  toast: (kind: Toast['kind'], message: string) => void
+  dismissToast: (id: string) => void
+  updateSettings: (patch: Partial<AppSettings>) => void
+  newSession: (name?: string) => void
+  renameSession: (id: string, name: string) => void
+  duplicateSession: (id: string) => void
+  deleteSession: (id: string) => Promise<void>
+  selectSession: (id: string) => void
+  importDocument: (file: File) => Promise<void>
+  importText: (text: string, name?: string) => Promise<void>
+  reExtract: () => void
+  updateQuestion: (id: string, patch: Partial<Question>) => void
+  addQuestion: (text: string, index?: number) => void
+  deleteQuestion: (id: string) => void
+  deleteSelected: () => void
+  toggleSelect: (id: string) => void
+  selectAll: (selected: boolean) => void
+  reorderQuestions: (from: number, to: number) => void
+  splitQuestion: (id: string, parts: string[]) => void
+  mergeWithNext: (id: string) => void
+  detectDuplicates: () => void
+  removeDuplicates: () => void
+  setInstructions: (patch: Partial<InstructionConfig>) => void
+  setActiveQuestion: (id: string) => void
+  setAnswer: (id: string, answer: string) => void
+  markCompleted: (id: string) => void
+  completeAndNext: () => void
+  fillCurrent: () => void
+  refreshExtension: () => void
+  startQueue: () => void
+  pauseQueue: () => void
+  stopQueue: () => void
+  skipQuestion: () => void
+  retryQuestion: (id: string) => void
+  restartQueue: () => void
+  nextQuestion: () => void
+  previousQuestion: () => void
+  resetStatuses: (clearAnswers: boolean) => void
+  isRunning: () => boolean
+}
+
+const AppContext = createContext<AppContextValue | null>(null)
+
+export function AppProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<AppState>(() => ({
+    ready: false,
+    sessions: [],
+    activeId: null,
+    view: 'upload',
+    settings: loadSettings(),
+    toasts: [],
+    parse: null,
+    extracting: false,
+    extension: { connection: 'checking', chatGptOpen: false, chatGptReady: false },
+  }))
+
+  const mirror = useRef(state)
+  const dispatch = useCallback((action: Action) => {
+    const next = reducer(mirror.current, action)
+    mirror.current = next
+    setState(next)
+  }, [])
+
+  const toast = useCallback(
+    (kind: Toast['kind'], message: string) => {
+      dispatch({ type: 'toast', toast: { id: crypto.randomUUID(), kind, message } })
+    },
+    [dispatch],
+  )
+
+  const currentSession = useCallback(
+    () => mirror.current.sessions.find((s) => s.id === mirror.current.activeId) ?? null,
+    [],
+  )
+
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      const settings = { ...DEFAULT_SETTINGS, ...loadSettings() }
+      applyTheme(settings.theme)
+      let sessions: Session[] = []
+      try {
+        sessions = await loadSessions()
+      } catch {
+        sessions = []
+      }
+      sessions = sessions.map((session) => ({
+        ...session,
+        running: false,
+        questions: session.questions.map((q) =>
+          q.status === 'processing' ? { ...q, status: 'pending' as QuestionStatus } : q,
+        ),
+      }))
+      if (sessions.length === 0) sessions = [createSession('First session')]
+      if (cancelled) return
+      dispatch({
+        type: 'hydrate',
+        sessions,
+        activeId: sessions[0].id,
+        settings,
+      })
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [dispatch])
+
+  useEffect(() => {
+    if (!state.ready) return
+    applyTheme(state.settings.theme)
+    saveSettings(state.settings)
+    const timer = setTimeout(() => {
+      saveSessions(state.sessions).catch(() => undefined)
+    }, 450)
+    return () => clearTimeout(timer)
+  }, [state.sessions, state.settings, state.ready])
+
+  const session = useMemo(
+    () => state.sessions.find((s) => s.id === state.activeId) ?? null,
+    [state.sessions, state.activeId],
+  )
+  const queue = useMemo(() => (session ? selectedQuestions(session.questions) : []), [session])
+  const progress = useMemo(() => queueProgress(session?.questions ?? []), [session?.questions])
+  const activeQuestion = useMemo(
+    () => session?.questions.find((q) => q.id === session.activeQuestionId) ?? queue[0] ?? null,
+    [session, queue],
+  )
+
+  const patchSession = useCallback(
+    (patch: Partial<Session>, id?: string) => {
+      const sessionId = id ?? mirror.current.activeId
+      if (!sessionId) return
+      dispatch({ type: 'session:patch', id: sessionId, patch })
+    },
+    [dispatch],
+  )
+
+  const setView = useCallback((view: ViewId) => dispatch({ type: 'view', view }), [dispatch])
+  const dismissToast = useCallback((id: string) => dispatch({ type: 'dismiss', id }), [dispatch])
+
+  const updateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      const settings = { ...mirror.current.settings, ...patch }
+      dispatch({ type: 'settings', settings })
+    },
+    [dispatch],
+  )
+
+  const newSession = useCallback(
+    (name?: string) => {
+      const count = mirror.current.sessions.length + 1
+      const created = createSession(name?.trim() || `Session ${count}`)
+      dispatch({ type: 'session:add', session: created })
+      dispatch({ type: 'view', view: 'upload' })
+    },
+    [dispatch],
+  )
+
+  const renameSession = useCallback(
+    (id: string, name: string) => {
+      const clean = name.trim()
+      if (clean) dispatch({ type: 'session:patch', id, patch: { name: clean } })
+    },
+    [dispatch],
+  )
+
+  const duplicateSession = useCallback(
+    (id: string) => {
+      const source = mirror.current.sessions.find((s) => s.id === id)
+      if (!source) return
+      const copy: Session = {
+        ...structuredClone(source),
+        id: crypto.randomUUID(),
+        name: `${source.name} copy`,
+        createdAt: now(),
+        updatedAt: now(),
+        running: false,
+        questions: source.questions.map((q) => {
+          const status = q.status === 'processing' ? 'pending' : q.status
+          return { ...structuredClone(q), id: crypto.randomUUID(), status }
+        }),
+      }
+      copy.activeQuestionId = copy.questions[0]?.id
+      dispatch({ type: 'session:add', session: copy })
+    },
+    [dispatch],
+  )
+
+  const deleteSession = useCallback(
+    async (id: string) => {
+      await deleteSessionRow(id).catch(() => undefined)
+      dispatch({ type: 'session:remove', id })
+    },
+    [dispatch],
+  )
+
+  const selectSession = useCallback(
+    (id: string) => {
+      if (id === mirror.current.activeId) return
+      const active = Boolean(
+        mirror.current.sessions.find((s) => s.id === mirror.current.activeId)?.running,
+      )
+      if (active) {
+        toast('error', 'Pause or stop the queue before switching sessions.')
+        return
+      }
+      dispatch({ type: 'session:active', id })
+    },
+    [dispatch, toast],
+  )
+
+  const applyImport = useCallback(
+    (doc: DocInfo, questions: Question[], warnings: string[]) => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId) return
+      dispatch({
+        type: 'session:patch',
+        id: sessionId,
+        patch: {
+          doc,
+          questions,
+          activeQuestionId: questions[0]?.id,
+          running: false,
+        },
+      })
+      dispatch({ type: 'view', view: 'questions' })
+      if (questions.length === 0) {
+        toast(
+          'info',
+          'No questions were detected. Add them manually or try a cleaner copy of the document.',
+        )
+      } else {
+        toast('success', `${questions.length} questions extracted from ${doc.name}.`)
+      }
+      warnings.slice(0, 2).forEach((warning) => toast('info', warning))
+    },
+    [dispatch, toast],
+  )
+
+  const importDocument = useCallback(
+    async (file: File) => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId) return
+      dispatch({
+        type: 'parse',
+        parse: {
+          busy: true,
+          fileName: file.name,
+          progress: { stage: 'reading', page: 0, total: 0, message: 'Opening document' },
+        },
+      })
+      try {
+        const result = await parseFile(file, {
+          ocrLang: mirror.current.settings.ocrLang,
+          onProgress: (progress) =>
+            dispatch({ type: 'parse', parse: { busy: true, fileName: file.name, progress } }),
+        })
+        if (!result.pages.length) {
+          throw new Error('No readable text was found. The file may be empty or image-only.')
+        }
+        dispatch({ type: 'extracting', value: true })
+        const questions = toQuestions(extractQuestions(result.pages))
+        const doc: DocInfo = {
+          name: file.name,
+          kind: result.kind,
+          size: file.size,
+          pages: result.pageCount,
+          usedOcr: result.usedOcr,
+          addedAt: now(),
+          pageTexts: result.pages,
+          hasOriginal: result.kind === 'pdf',
+        }
+        if (result.kind === 'pdf') await saveFile(sessionId, file).catch(() => undefined)
+        applyImport(doc, questions, result.warnings)
+      } catch (error) {
+        toast('error', (error as Error).message || 'The document could not be processed.')
+      } finally {
+        dispatch({ type: 'parse', parse: null })
+        dispatch({ type: 'extracting', value: false })
+      }
+    },
+    [applyImport, dispatch, toast],
+  )
+
+  const importText = useCallback(
+    async (text: string, name = 'Pasted text') => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId) return
+      if (!text.trim()) {
+        toast('error', 'Paste some text first.')
+        return
+      }
+      try {
+        const pages = textToPages(text)
+        const questions = toQuestions(extractQuestions(pages))
+        const doc: DocInfo = {
+          name,
+          kind: 'text',
+          size: new Blob([text]).size,
+          addedAt: now(),
+          pageTexts: pages,
+        }
+        applyImport(doc, questions, [])
+      } catch (error) {
+        toast('error', (error as Error).message || 'The text could not be processed.')
+      }
+    },
+    [applyImport, toast],
+  )
+
+  const reExtract = useCallback(() => {
+    const current = currentSession()
+    if (!current?.doc?.pageTexts) {
+      toast('error', 'There is no stored document text to re-extract from.')
+      return
+    }
+    dispatch({ type: 'extracting', value: true })
+    try {
+      const questions = toQuestions(extractQuestions(current.doc.pageTexts))
+      dispatch({ type: 'session:patch', id: current.id, patch: { questions, activeQuestionId: questions[0]?.id } })
+      toast('success', `Re-extracted ${questions.length} questions.`)
+    } finally {
+      dispatch({ type: 'extracting', value: false })
+    }
+  }, [currentSession, dispatch, toast])
+
+  const updateQuestion = useCallback(
+    (id: string, patch: Partial<Question>) => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId) return
+      const safe = patch.text !== undefined ? { ...patch, edited: true } : patch
+      dispatch({ type: 'question:patch', sessionId, id, patch: safe })
+    },
+    [dispatch],
+  )
+
+  const addQuestion = useCallback(
+    (text: string, index?: number) => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId || !text.trim()) return
+      const question: Question = {
+        id: crypto.randomUUID(),
+        text: text.trim(),
+        status: 'pending',
+        selected: true,
+        answer: '',
+        confidence: 1,
+        edited: true,
+      }
+      if (index !== undefined) {
+        const current = currentSession()
+        if (current) {
+          const questions = [...current.questions]
+          questions.splice(index, 0, question)
+          dispatch({ type: 'questions:set', sessionId, questions })
+          return
+        }
+      }
+      dispatch({ type: 'question:add', sessionId, question })
+    },
+    [currentSession, dispatch],
+  )
+
+  const deleteQuestion = useCallback(
+    (id: string) => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId) return
+      dispatch({ type: 'question:delete', sessionId, ids: [id] })
+    },
+    [dispatch],
+  )
+
+  const deleteSelected = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const ids = current.questions.filter((q) => q.selected).map((q) => q.id)
+    if (!ids.length) {
+      toast('info', 'No questions are selected.')
+      return
+    }
+    dispatch({ type: 'question:delete', sessionId: current.id, ids })
+    toast('success', `Deleted ${ids.length} questions.`)
+  }, [currentSession, dispatch, toast])
+
+  const toggleSelect = useCallback(
+    (id: string) => {
+      const current = currentSession()
+      const question = current?.questions.find((q) => q.id === id)
+      if (!current || !question) return
+      dispatch({
+        type: 'question:patch',
+        sessionId: current.id,
+        id,
+        patch: { selected: !question.selected },
+      })
+    },
+    [currentSession, dispatch],
+  )
+
+  const selectAll = useCallback(
+    (selected: boolean) => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId) return
+      dispatch({ type: 'questions:selectAll', sessionId, selected })
+    },
+    [dispatch],
+  )
+
+  const reorderQuestions = useCallback(
+    (from: number, to: number) => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId) return
+      dispatch({ type: 'question:reorder', sessionId, from, to })
+    },
+    [dispatch],
+  )
+
+  const splitQuestion = useCallback(
+    (id: string, parts: string[]) => {
+      const current = currentSession()
+      const question = current?.questions.find((q) => q.id === id)
+      if (!current || !question) return
+      const cleaned = parts.map((p) => p.trim()).filter(Boolean)
+      if (cleaned.length < 2) {
+        toast('error', 'A split needs at least two non-empty parts.')
+        return
+      }
+      dispatch({
+        type: 'question:replace',
+        sessionId: current.id,
+        id,
+        questions: cleaned.map((text, index) => ({
+          id: crypto.randomUUID(),
+          text,
+          number: index === 0 ? question.number : undefined,
+          page: question.page,
+          marks: undefined,
+          status: 'pending',
+          selected: true,
+          answer: '',
+          confidence: question.confidence,
+          edited: true,
+        })),
+      })
+      toast('success', `Split into ${cleaned.length} questions.`)
+    },
+    [currentSession, dispatch, toast],
+  )
+
+  const mergeWithNext = useCallback(
+    (id: string) => {
+      const current = currentSession()
+      if (!current) return
+      const index = current.questions.findIndex((q) => q.id === id)
+      const next = current.questions[index + 1]
+      if (index === -1 || !next) {
+        toast('error', 'There is no next question to merge with.')
+        return
+      }
+      const merged: Question = {
+        ...current.questions[index],
+        text: `${current.questions[index].text} ${next.text}`.replace(/\s+/g, ' ').trim(),
+        marks: current.questions[index].marks ?? next.marks,
+        answer: '',
+        status: 'pending',
+        edited: true,
+      }
+      const questions = [...current.questions]
+      questions.splice(index, 2, merged)
+      dispatch({ type: 'questions:set', sessionId: current.id, questions })
+      toast('success', 'Questions merged.')
+    },
+    [currentSession, dispatch, toast],
+  )
+
+  const detectDuplicates = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const groups = findDuplicateGroups(current.questions.map((q) => q.text))
+    if (!groups.length) {
+      dispatch({
+        type: 'session:patch',
+        id: current.id,
+        patch: { questions: current.questions.map((q) => ({ ...q, duplicateOf: undefined })) },
+      })
+      toast('info', 'No duplicate questions found.')
+      return
+    }
+    const duplicateMap = new Map<string, string>()
+    for (const group of groups) {
+      const canonical = current.questions[group.canonicalIndex]
+      for (const index of group.indexes) {
+        if (index === group.canonicalIndex) continue
+        duplicateMap.set(current.questions[index].id, canonical.id)
+      }
+    }
+    dispatch({
+      type: 'session:patch',
+      id: current.id,
+      patch: {
+        questions: current.questions.map((q) => ({ ...q, duplicateOf: duplicateMap.get(q.id) })),
+      },
+    })
+    toast('success', `${duplicateMap.size} duplicate questions flagged.`)
+  }, [currentSession, dispatch, toast])
+
+  const removeDuplicates = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const ids = current.questions.filter((q) => q.duplicateOf).map((q) => q.id)
+    if (!ids.length) {
+      toast('info', 'Run "Find duplicates" first.')
+      return
+    }
+    dispatch({ type: 'question:delete', sessionId: current.id, ids })
+    toast('success', `Removed ${ids.length} duplicates.`)
+  }, [currentSession, dispatch, toast])
+
+  const setInstructions = useCallback(
+    (patch: Partial<InstructionConfig>) => {
+      const current = currentSession()
+      if (!current) return
+      patchSession({ instructions: { ...current.instructions, ...patch } })
+    },
+    [currentSession, patchSession],
+  )
+
+  const setActiveQuestion = useCallback(
+    (id: string) => patchSession({ activeQuestionId: id }),
+    [patchSession],
+  )
+
+  const setAnswer = useCallback(
+    (id: string, answer: string) => {
+      const current = currentSession()
+      if (!current) return
+      dispatch({ type: 'question:patch', sessionId: current.id, id, patch: { answer } })
+    },
+    [currentSession, dispatch],
+  )
+
+  /** Hands one question to the extension, which fills the ChatGPT composer. */
+  const sendQuestion = useCallback(
+    async (id: string, options: { force?: boolean } = {}): Promise<boolean> => {
+      const current = currentSession()
+      if (!current) return false
+      const question = current.questions.find((q) => q.id === id)
+      if (!question) return false
+
+      // Duplicate guard: the same question is not inserted twice while it is
+      // still waiting in the composer. Resume or "Insert again" forces it.
+      if (!options.force && current.filledQuestionId === id && question.status === 'processing') {
+        return true
+      }
+
+      const queue = selectedQuestions(current.questions)
+      const index = queue.findIndex((q) => q.id === id)
+      const result = await fillWithExtension({
+        questionId: question.id,
+        questionText: question.text,
+        prompt: buildQuestionPrompt(question, current.instructions),
+        index: index >= 0 ? index + 1 : 1,
+        total: queue.length,
+        force: options.force,
+      })
+
+      if (!result.ok) {
+        patchSession({ running: false })
+        if (result.missing) {
+          dispatch({
+            type: 'extension',
+            info: { ...mirror.current.extension, connection: 'missing', detail: result.error },
+          })
+          toast(
+            'error',
+            'The QuestionFlow extension is not installed. Load the extension folder in your browser, then refresh.',
+          )
+        } else if (result.error === 'no-chatgpt-tab' || result.error === 'chatgpt-unreachable') {
+          toast('error', 'Open ChatGPT in a tab first, then press Start again.')
+        } else if (result.error === 'composer-not-found') {
+          toast('error', 'ChatGPT is open but its message box was not found. Reload the ChatGPT tab.')
+        } else {
+          toast('error', `The question could not be inserted: ${result.error || 'unknown error'}.`)
+        }
+        return false
+      }
+
+      dispatch({
+        type: 'question:patch',
+        sessionId: current.id,
+        id,
+        patch: { status: 'processing', error: undefined },
+      })
+      patchSession({ running: true, activeQuestionId: id, filledQuestionId: id })
+      if (result.duplicate) toast('info', 'This question is already in the ChatGPT composer.')
+      return true
+    },
+    [currentSession, dispatch, patchSession, toast],
+  )
+
+  const markCompleted = useCallback(
+    (id: string) => {
+      const current = currentSession()
+      if (!current) return
+      const nextId = nextSelectedId(current.questions, id)
+      dispatch({
+        type: 'question:patch',
+        sessionId: current.id,
+        id,
+        patch: { status: 'completed', answeredAt: now(), error: undefined },
+      })
+
+      if (nextId && nextId !== id) {
+        patchSession({ activeQuestionId: nextId })
+        if (current.running) void sendQuestion(nextId)
+      } else {
+        patchSession({ running: false })
+        toast('success', 'All selected questions are completed.')
+      }
+    },
+    [currentSession, dispatch, patchSession, sendQuestion, toast],
+  )
+
+  /** Confirms the active question and moves the queue on. */
+  const completeAndNext = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const id = current.activeQuestionId ?? selectedQuestions(current.questions)[0]?.id
+    if (!id) {
+      toast('info', 'There is no question to confirm.')
+      return
+    }
+    markCompleted(id)
+  }, [currentSession, markCompleted, toast])
+
+  const fillCurrent = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const id =
+      current.activeQuestionId ?? selectedQuestions(current.questions)[0]?.id
+    if (!id) {
+      toast('info', 'Select a question first.')
+      return
+    }
+    void sendQuestion(id, { force: true })
+  }, [currentSession, sendQuestion, toast])
+
+  const startQueue = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const queue = selectedQuestions(current.questions)
+    if (!queue.length) {
+      toast('error', 'Select at least one question first.')
+      return
+    }
+    if (!mirror.current.extension || mirror.current.extension.connection === 'missing') {
+      toast(
+        'error',
+        'The QuestionFlow extension is not installed. Load the extension folder, then reload this page.',
+      )
+      return
+    }
+    const active = current.questions.find((q) => q.id === current.activeQuestionId)
+    const reusable = Boolean(
+      active && active.selected && !['completed', 'skipped'].includes(active.status),
+    )
+    const fallback =
+      queue.find((q) => ['pending', 'paused', 'failed'].includes(q.status)) ??
+      queue.find((q) => q.id === firstActionableId(current.questions)) ??
+      queue.find((q) => !['completed', 'skipped'].includes(q.status)) ??
+      queue[0]
+    const targetId = reusable && active ? active.id : fallback.id
+    void sendQuestion(targetId, { force: true })
+  }, [currentSession, sendQuestion, toast])
+
+  const pauseQueue = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    if (!current.running) {
+      toast('info', 'The queue is not running.')
+      return
+    }
+    patchSession({ running: false })
+    const active = current.questions.find((q) => q.id === current.activeQuestionId)
+    if (active && active.status === 'processing') {
+      dispatch({
+        type: 'question:patch',
+        sessionId: current.id,
+        id: active.id,
+        patch: { status: 'paused' },
+      })
+    }
+    toast('info', 'Queue paused. Press Resume to insert the question again.')
+  }, [currentSession, dispatch, patchSession, toast])
+
+  const stopQueue = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    patchSession({ running: false })
+    const active = current.questions.find((q) => q.id === current.activeQuestionId)
+    if (active && (active.status === 'paused' || active.status === 'processing')) {
+      dispatch({
+        type: 'question:patch',
+        sessionId: current.id,
+        id: active.id,
+        patch: { status: 'pending', error: undefined },
+      })
+    }
+    toast('info', 'Queue stopped.')
+  }, [currentSession, dispatch, patchSession, toast])
+
+  const skipQuestion = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const id = current.activeQuestionId
+    if (!id) {
+      toast('info', 'No question is selected.')
+      return
+    }
+    const nextId = nextSelectedId(current.questions, id)
+    dispatch({
+      type: 'question:patch',
+      sessionId: current.id,
+      id,
+      patch: { status: 'skipped', error: undefined },
+    })
+    if (nextId && nextId !== id) {
+      patchSession({ activeQuestionId: nextId })
+      if (current.running) void sendQuestion(nextId, { force: true })
+    } else {
+      patchSession({ running: false })
+    }
+  }, [currentSession, dispatch, patchSession, sendQuestion, toast])
+
+  const retryQuestion = useCallback(
+    (id: string) => {
+      const current = currentSession()
+      if (!current) return
+      dispatch({
+        type: 'question:patch',
+        sessionId: current.id,
+        id,
+        patch: { status: 'pending', error: undefined, answer: '' },
+      })
+      patchSession({ activeQuestionId: id })
+      void sendQuestion(id, { force: true })
+    },
+    [currentSession, dispatch, patchSession, sendQuestion],
+  )
+
+  const restartQueue = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const first = selectedQuestions(current.questions)[0]?.id
+    dispatch({
+      type: 'session:patch',
+      id: current.id,
+      patch: {
+        questions: current.questions.map((q) => ({
+          ...q,
+          answer: '',
+          status: 'pending',
+          error: undefined,
+          answeredAt: undefined,
+        })),
+        activeQuestionId: first,
+        filledQuestionId: undefined,
+        running: false,
+      },
+    })
+    toast('info', 'Queue restarted from the first question. Answers were cleared.')
+    if (first) void sendQuestion(first, { force: true })
+  }, [currentSession, dispatch, sendQuestion, toast])
+
+  const nextQuestion = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const id = nextSelectedId(current.questions, current.activeQuestionId)
+    if (id) patchSession({ activeQuestionId: id })
+  }, [currentSession, patchSession])
+
+  const previousQuestion = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const id = previousSelectedId(current.questions, current.activeQuestionId)
+    if (id) patchSession({ activeQuestionId: id })
+  }, [currentSession, patchSession])
+
+  const resetStatuses = useCallback(
+    (clearAnswers: boolean) => {
+      const current = currentSession()
+      if (!current) return
+      if (current.running) {
+        toast('error', 'Stop the queue before resetting.')
+        return
+      }
+      dispatch({
+        type: 'session:patch',
+        id: current.id,
+        patch: {
+          questions: current.questions.map((q) => ({
+            ...q,
+            status: 'pending',
+            error: undefined,
+            ...(clearAnswers ? { answer: '', answeredAt: undefined } : {}),
+          })),
+          activeQuestionId: current.questions[0]?.id,
+          filledQuestionId: undefined,
+        },
+      })
+      toast('success', clearAnswers ? 'Answers cleared and queue reset.' : 'Queue statuses reset.')
+    },
+    [currentSession, dispatch, toast],
+  )
+
+  const isRunning = useCallback(() => Boolean(currentSession()?.running), [currentSession])
+
+  const refreshExtension = useCallback(async () => {
+    const info = await fetchExtensionStatus()
+    dispatch({ type: 'extension', info })
+  }, [dispatch])
+
+  useEffect(() => {
+    if (!state.ready) return
+    let alive = true
+    const check = async () => {
+      const info = await fetchExtensionStatus()
+      if (alive) dispatch({ type: 'extension', info })
+    }
+    void check()
+    const timer = window.setInterval(check, 5000)
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window) return
+      if (event.data?.source === 'questionflow:ready') void check()
+    }
+    window.addEventListener('message', onMessage)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+      window.removeEventListener('message', onMessage)
+    }
+  }, [state.ready, dispatch])
+
+  // Shares the current queue position with the extension popup.
+  useEffect(() => {
+    if (!state.ready) return
+    postSiteState({
+      running: Boolean(session?.running),
+      index: activeQuestion ? queue.findIndex((q) => q.id === activeQuestion.id) + 1 : 0,
+      total: queue.length,
+      completed: progress.completed,
+      question: activeQuestion?.text ?? '',
+      questionId: activeQuestion?.id ?? null,
+    })
+  }, [state.ready, session?.running, activeQuestion, queue, progress.completed])
+
+  // Controls in the extension popup drive the same queue actions.
+  const commandsRef = useRef<(command: string) => void>(() => undefined)
+  commandsRef.current = (command: string) => {
+    if (command === 'start' || command === 'resume') startQueue()
+    else if (command === 'next') completeAndNext()
+    else if (command === 'pause') pauseQueue()
+    else if (command === 'stop') stopQueue()
+  }
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window) return
+      const data = event.data as { source?: string; command?: string } | null
+      if (data?.source !== 'questionflow:command' || typeof data.command !== 'string') return
+      commandsRef.current(data.command)
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [])
+
+  const value = useMemo<AppContextValue>(
+    () => ({
+      state,
+      session,
+      progress,
+      queue,
+      activeQuestion,
+      setView,
+      toast,
+      dismissToast,
+      updateSettings,
+      newSession,
+      renameSession,
+      duplicateSession,
+      deleteSession,
+      selectSession,
+      importDocument,
+      importText,
+      reExtract,
+      updateQuestion,
+      addQuestion,
+      deleteQuestion,
+      deleteSelected,
+      toggleSelect,
+      selectAll,
+      reorderQuestions,
+      splitQuestion,
+      mergeWithNext,
+      detectDuplicates,
+      removeDuplicates,
+      setInstructions,
+      setActiveQuestion,
+      setAnswer,
+      markCompleted,
+      completeAndNext,
+      fillCurrent,
+      refreshExtension,
+      startQueue,
+      pauseQueue,
+      stopQueue,
+      skipQuestion,
+      retryQuestion,
+      restartQueue,
+      nextQuestion,
+      previousQuestion,
+      resetStatuses,
+      isRunning,
+    }),
+    [
+      state,
+      session,
+      progress,
+      queue,
+      activeQuestion,
+      setView,
+      toast,
+      dismissToast,
+      updateSettings,
+      newSession,
+      renameSession,
+      duplicateSession,
+      deleteSession,
+      selectSession,
+      importDocument,
+      importText,
+      reExtract,
+      updateQuestion,
+      addQuestion,
+      deleteQuestion,
+      deleteSelected,
+      toggleSelect,
+      selectAll,
+      reorderQuestions,
+      splitQuestion,
+      mergeWithNext,
+      detectDuplicates,
+      removeDuplicates,
+      setInstructions,
+      setActiveQuestion,
+      setAnswer,
+      markCompleted,
+      completeAndNext,
+      fillCurrent,
+      refreshExtension,
+      startQueue,
+      pauseQueue,
+      stopQueue,
+      skipQuestion,
+      retryQuestion,
+      restartQueue,
+      nextQuestion,
+      previousQuestion,
+      resetStatuses,
+      isRunning,
+    ],
+  )
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>
+}
+
+export function useApp(): AppContextValue {
+  const value = useContext(AppContext)
+  if (!value) throw new Error('useApp must be used inside AppProvider')
+  return value
+}
