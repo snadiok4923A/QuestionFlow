@@ -187,7 +187,7 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
 
   const STOP_SELECTOR = 'button[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop streaming"]'
   const SEND_SELECTOR = 'button[data-testid="send-button"], button#composer-submit-button[aria-label="Send prompt"], button[aria-label="Send prompt"]'
-  const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"], button[aria-label="Copy"]'
+  const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"]'
   const autoTurns = new Map()
   const sentQuestions = new Set()
   const runRoutes = new Map()
@@ -217,7 +217,7 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
     if (status.state === "completed" || status.state === "failed") {
       clearInterval(turn.timer)
       turn.observer?.disconnect()
-      document.removeEventListener("click", turn.onClick, true)
+      if (turn.onClick) document.removeEventListener("click", turn.onClick, true)
       if (status.state === "completed") runRoutes.set(turn.runId, turn.route)
       if (activeAuto === turn) activeAuto = null
     }
