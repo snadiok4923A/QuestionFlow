@@ -13,6 +13,7 @@ import {
   DEFAULT_SETTINGS,
   type AppSettings,
   type DocInfo,
+  type ExtractedQuestion,
   type InstructionConfig,
   type Question,
   type QuestionStatus,
@@ -22,7 +23,7 @@ import {
 } from '../types'
 import { loadSessions, saveFile, saveSessions, deleteSession as deleteSessionRow } from '../lib/db'
 import { applyTheme, loadSettings, saveSettings } from '../lib/settings'
-import { extractQuestions } from '../lib/extract/extract'
+import { extractQuestionsSmart } from '../lib/extract/smart'
 import { findDuplicateGroups } from '../lib/extract/duplicates'
 import { parseFile, textToPages, type ParseProgress } from '../lib/document/parse'
 import { firstActionableId, nextSelectedId, previousSelectedId, queueProgress, selectedQuestions } from '../lib/queue/machine'
@@ -205,7 +206,7 @@ function reducer(state: AppState, action: Action): AppState {
   }
 }
 
-function toQuestions(extracted: ReturnType<typeof extractQuestions>): Question[] {
+function toQuestions(extracted: ExtractedQuestion[]): Question[] {
   return extracted.map((item) => ({
     id: crypto.randomUUID(),
     text: item.text,
@@ -490,7 +491,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           throw new Error('No readable text was found. The file may be empty or image-only.')
         }
         dispatch({ type: 'extracting', value: true })
-        const questions = toQuestions(extractQuestions(result.pages))
+        const questions = toQuestions(extractQuestionsSmart(result.pages))
         const doc: DocInfo = {
           name: file.name,
           kind: result.kind,
@@ -523,7 +524,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       try {
         const pages = textToPages(text)
-        const questions = toQuestions(extractQuestions(pages))
+        const questions = toQuestions(extractQuestionsSmart(pages))
         const doc: DocInfo = {
           name,
           kind: 'text',
@@ -547,7 +548,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     dispatch({ type: 'extracting', value: true })
     try {
-      const questions = toQuestions(extractQuestions(current.doc.pageTexts))
+      const questions = toQuestions(extractQuestionsSmart(current.doc.pageTexts))
       dispatch({ type: 'session:patch', id: current.id, patch: { questions, activeQuestionId: questions[0]?.id } })
       toast('success', `Re-extracted ${questions.length} questions.`)
     } finally {

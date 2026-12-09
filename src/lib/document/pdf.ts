@@ -1,6 +1,6 @@
 import * as pdfjs from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import type { PageText } from '../../types'
+import type { PageLine, PageText } from '../../types'
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -26,25 +26,43 @@ export interface PdfResult {
 interface TextFragment {
   str: string
   transform: number[]
+  width?: number
+  height?: number
 }
 
-function groupTextItems(items: TextFragment[]): string {
-  const rows = new Map<number, Array<{ x: number; text: string }>>()
+function groupTextItems(
+  items: TextFragment[],
+  pageWidth: number,
+  pageHeight: number,
+): PageLine[] {
+  const rows = new Map<number, Array<{ x: number; width: number; text: string }>>()
   for (const item of items) {
     if (!item.str) continue
     const y = Math.round(item.transform[5] * 2) / 2
     const x = item.transform[4]
     const row = rows.get(y) ?? []
-    row.push({ x, text: item.str })
+    row.push({ x, width: item.width ?? 0, text: item.str })
     rows.set(y, row)
   }
-  const lines: string[] = []
+  const lines: PageLine[] = []
   const orderedY = [...rows.keys()].sort((a, b) => b - a)
+  const clamp = (value: number) => Math.max(0, Math.min(1, value))
   for (const y of orderedY) {
     const row = rows.get(y)!.sort((a, b) => a.x - b.x)
-    lines.push(row.map((cell) => cell.text).join(' ').replace(/\s+/g, ' ').trim())
+    const text = row.map((cell) => cell.text).join(' ').replace(/\s+/g, ' ').trim()
+    if (!text) continue
+    const x0 = Math.min(...row.map((cell) => cell.x))
+    const x1 = Math.max(...row.map((cell) => cell.x + cell.width))
+    const height = 10
+    lines.push({
+      text,
+      x0: clamp(x0 / pageWidth),
+      x1: clamp(x1 / pageWidth),
+      y0: clamp(1 - (y + height) / pageHeight),
+      y1: clamp(1 - y / pageHeight),
+    })
   }
-  return lines.join('\n')
+  return lines
 }
 
 let ocrWorkerPromise: Promise<import('tesseract.js').Worker> | null = null
@@ -127,10 +145,11 @@ export async function parsePdf(file: File, options: PdfOptions): Promise<PdfResu
           (item): item is TextFragment =>
             typeof item.str === 'string' && Array.isArray(item.transform),
         )
-      const text = groupTextItems(fragments).trim()
+      const lines = groupTextItems(fragments, page.view[2], page.view[3])
+      const text = lines.map((line) => line.text).join('\n').trim()
 
       if (text.replace(/\s/g, '').length >= 24 || ocrFailed) {
-        pages.push({ page: i, text })
+        pages.push({ page: i, text, lines })
         continue
       }
 
