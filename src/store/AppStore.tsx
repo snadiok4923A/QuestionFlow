@@ -778,6 +778,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (id: string, options: { force?: boolean } = {}): Promise<boolean> => {
       const current = currentSession()
       if (!current || fillInFlight.current) return false
+      if (current.running && current.filledQuestionId && current.filledQuestionId !== id &&
+          current.questions.some((q) => q.id === current.filledQuestionId && q.status === 'processing')) {
+        toast('info', 'Confirm or pause the current question before inserting another.')
+        return false
+      }
       const question = current.questions.find((q) => q.id === id)
       if (!question || ['completed', 'skipped'].includes(question.status)) return false
       if (!options.force && current.filledQuestionId === id && question.status === 'processing') {
@@ -970,6 +975,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     const question = current.questions.find((q) => q.id === id)
     if (!question || ['completed', 'skipped'].includes(question.status)) return
+    if (current.running && current.filledQuestionId !== id) return
     const nextId = nextActionableId(current.questions, id)
     dispatch({
       type: 'question:patch',
