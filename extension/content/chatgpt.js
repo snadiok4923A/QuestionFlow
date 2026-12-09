@@ -1,9 +1,23 @@
-/**
- * ChatGPT content script — writes one prompt into the message composer.
- *
- * It deliberately never reads the conversation, never clicks Send and never
- * touches ChatGPT storage, cookies or tokens. The only page information it
- * looks at is the composer element and the tab title.
+function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, totalTimeoutMs = 600000) {
+  let sawBusy = false, idleSince = null, terminal = null;
+  return function observe(s) {
+    if (terminal) return terminal;
+    const fail = (error) => terminal = {state:"failed",error};
+    if (s.error) return fail(s.error);
+    if (s.now - startAt >= totalTimeoutMs) return fail("completion-timeout");
+    if (s.busy) { sawBusy = true; idleSince = null; }
+    if (!sawBusy && s.now - startAt >= startTimeoutMs) return fail("generation-start-not-confirmed");
+    if (sawBusy && !s.busy && s.userAdded && s.assistantAdded && s.finishedControl && s.ready) {
+      if (idleSince === null) idleSince = s.now;
+      if (s.now - idleSince >= settleMs) return terminal = {state:"completed"};
+    } else idleSince = null;
+    return {state:sawBusy?"generating":"waiting"};
+  };
+}
+;
+/** QuestionFlow composer insertion and optional user-started sequential submission.
+ * The automatic mode observes visible generation controls and turn identities only.
+ * It never reads assistant text, uses private endpoints, or bypasses limits.
  */
 (function () {
   const api = globalThis.browser ?? globalThis.chrome
@@ -170,6 +184,128 @@
     return { ok: true, duplicate: false }
   }
 
+
+  const STOP_SELECTOR = 'button[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop streaming"]'
+  const SEND_SELECTOR = 'button[data-testid="send-button"], button#composer-submit-button[aria-label="Send prompt"], button[aria-label="Send prompt"]'
+  const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"]'
+  const autoTurns = new Map()
+  const sentQuestions = new Set()
+  const runRoutes = new Map()
+  let activeAuto = null
+
+  function onScreen(el) {
+    if (!el) return false
+    const rect = el.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+  }
+
+  const shown = (selector, root = document) => Array.from(root.querySelectorAll(selector)).filter(onScreen)
+  const busy = () => shown(STOP_SELECTOR).length > 0
+  const roleTurns = (role) => {
+    const entries = Array.from(document.querySelectorAll('[data-message-author-role="' + role + '"]'))
+    return new Map(entries.map(el => [el.getAttribute("data-message-id") || el, el]))
+  }
+  const newTurns = (role, baseline) => Array.from(roleTurns(role)).filter(([id]) => !baseline.has(id)).map(([, el]) => el)
+  const currentRoute = () => location.origin + location.pathname
+  function snapshotAuto(turn) {
+    return {ok: true, state: turn.state, error: turn.error, token: turn.token}
+  }
+
+  function finishAuto(turn, status) {
+    turn.state = status.state
+    turn.error = status.error
+    if (status.state === "completed" || status.state === "failed") {
+      clearInterval(turn.timer)
+      turn.observer?.disconnect()
+      if (turn.onClick) document.removeEventListener("click", turn.onClick, true)
+      if (status.state === "completed") runRoutes.set(turn.runId, turn.route)
+      if (activeAuto === turn) activeAuto = null
+    }
+  }
+
+  function observeAuto(turn) {
+    if (turn.state === "completed" || turn.state === "failed") return
+    try {
+      const route = currentRoute()
+      if (route !== turn.route) {
+        // Creating a new chat can replace the root URL once. Never follow other navigation.
+        if (turn.route === location.origin + "/" && /^\/c\/[^/]+\/?$/.test(location.pathname)) {
+          turn.route = route
+        } else {
+          finishAuto(turn, {state:"failed",error:"conversation-changed"})
+          return
+        }
+      }
+      const users = newTurns("user", turn.users)
+      const assistants = newTurns("assistant", turn.assistants)
+      const assistant = assistants[0]
+      const scope = assistant?.closest('article, [data-testid^="conversation-turn-"]')
+      const composer = findComposer()
+      const alert = shown('[role="alert"]').some(el => !turn.alerts.has(el))
+      const error = users.length > 1 ? "unexpected-extra-user-turn" :
+        assistants.length > 1 ? "ambiguous-assistant-turn" : alert ? "page-alert-check-chatgpt" : undefined
+      finishAuto(turn, turn.observe({
+        now: Date.now(), busy: busy(), userAdded: users.length === 1,
+        assistantAdded: assistants.length === 1,
+        finishedControl: Boolean(scope && shown(FINISHED_SELECTOR, scope).length),
+        ready: Boolean(composer && !normalize(readComposer(composer))), error
+      }))
+    } catch {
+      finishAuto(turn, {state:"failed",error:"completion-signal-unavailable"})
+    }
+  }
+
+  async function autoSubmit(payload) {
+    const token = payload.token
+    const key = payload.sessionId + ":" + payload.questionId
+    if (typeof token !== "string" || !token || !payload.runId || !payload.sessionId || !payload.questionId) {
+      return {ok:false,error:"invalid-auto-request"}
+    }
+    if (autoTurns.has(token)) return snapshotAuto(autoTurns.get(token))
+    if (activeAuto || busy()) return {ok:false,error:"another-answer-is-in-progress"}
+    if (runRoutes.has(payload.runId) && runRoutes.get(payload.runId) !== currentRoute()) return {ok:false,error:"conversation-changed"}
+    if (sentQuestions.has(key)) return {ok:false,error:"question-already-submitted-check-chat"}
+    if (sentQuestions.size >= 2000) return {ok:false,error:"session-safety-limit-check-chat"}
+    const composer = findComposer()
+    if (!composer || normalize(readComposer(composer))) return {ok:false,error:"composer-not-empty-or-unavailable"}
+    const text = payload.prompt
+    if (typeof text !== "string" || !text.trim()) return {ok:false,error:"empty-prompt"}
+    const turn = {token,runId:payload.runId,state:"waiting",route:currentRoute(),users:roleTurns("user"),
+      assistants:roleTurns("assistant"),alerts:new Set(shown('[role="alert"]'))}
+    activeAuto = turn
+    autoTurns.set(token, turn)
+    try {
+      if (!await insertText(composer, text) || normalize(readComposer(composer)) !== normalize(text)) {
+        finishAuto(turn,{state:"failed",error:"prompt-insertion-not-confirmed"})
+        return snapshotAuto(turn)
+      }
+      const button = shown(SEND_SELECTOR).find(el => !el.disabled && el.getAttribute("aria-disabled") !== "true")
+      if (!button || busy() || currentRoute() !== turn.route ||
+          newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
+        finishAuto(turn,{state:"failed",error:"send-not-ready-check-composer"})
+        return snapshotAuto(turn)
+      }
+      // At most one click for this question in this tab, even if delivery is uncertain.
+      sentQuestions.add(key)
+      turn.observe = createCompletionGate(Date.now())
+      turn.onClick = event => {
+        if (event.isTrusted && event.target?.closest?.(STOP_SELECTOR)) {
+          finishAuto(turn,{state:"failed",error:"generation-stopped-by-user"})
+        }
+      }
+      document.addEventListener("click",turn.onClick,true)
+      turn.observer = new MutationObserver(() => observeAuto(turn))
+      turn.observer.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:["data-testid","aria-label","aria-disabled","disabled","data-message-id","data-message-author-role"]})
+      turn.timer = setInterval(() => observeAuto(turn),250)
+      button.click()
+      observeAuto(turn)
+      return snapshotAuto(turn)
+    } catch {
+      finishAuto(turn,{state:"failed",error:"submission-uncertain-check-chat"})
+      return snapshotAuto(turn)
+    }
+  }
+
   api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || typeof message.type !== "string") return
 
@@ -183,7 +319,17 @@
       return
     }
 
+    if (message.type === "QF_AUTO_SUBMIT") {
+      autoSubmit(message.payload || {}).then(sendResponse).catch(() => sendResponse({ok:false,error:"submission-uncertain-check-chat"}))
+      return true
+    }
+    if (message.type === "QF_AUTO_STATUS") {
+      const turn = autoTurns.get(message.payload?.token)
+      sendResponse(turn ? snapshotAuto(turn) : {ok:false,error:"turn-not-found-check-chat"})
+      return
+    }
     if (message.type === "QF_FILL") {
+      if (activeAuto) { sendResponse({ok:false,error:"automatic-turn-in-progress"}); return }
       fillComposer(message.payload || {})
         .then(sendResponse)
         .catch((error) =>

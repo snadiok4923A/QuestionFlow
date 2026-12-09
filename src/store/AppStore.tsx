@@ -26,12 +26,14 @@ import { applyTheme, loadSettings, saveSettings } from '../lib/settings'
 import { extractQuestionsSmart } from '../lib/extract/smart'
 import { findDuplicateGroups } from '../lib/extract/duplicates'
 import { parseFile, textToPages, type ParseProgress } from '../lib/document/parse'
-import { firstActionableId, nextSelectedId, previousSelectedId, queueProgress, selectedQuestions } from '../lib/queue/machine'
+import { firstActionableId, nextActionableId, nextSelectedId, previousSelectedId, queueProgress, selectedQuestions } from '../lib/queue/machine'
 import { buildQuestionPrompt } from '../lib/prompt'
 import {
   fetchExtensionStatus,
   fillWithExtension,
   postSiteState,
+  submitAutomaticTurn,
+  readAutomaticTurn,
   type ExtensionInfo,
 } from '../lib/extension/bridge'
 
@@ -260,6 +262,7 @@ export interface AppContextValue {
   fillCurrent: () => void
   refreshExtension: () => void
   startQueue: () => void
+  startAutoQueue: () => void
   pauseQueue: () => void
   stopQueue: () => void
   skipQuestion: () => void
@@ -287,6 +290,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }))
 
   const mirror = useRef(state)
+  const fillInFlight = useRef(false)
+  const fillEpoch = useRef(0)
+  const autoRun = useRef<{sessionId:string;paused:boolean;stopped:boolean} | null>(null)
   const dispatch = useCallback((action: Action) => {
     const next = reducer(mirror.current, action)
     mirror.current = next
@@ -319,7 +325,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       sessions = sessions.map((session) => ({
         ...session,
         running: false,
+        autoMode: false,
+        autoPendingId: undefined,
         questions: session.questions.map((q) =>
+          q.id === session.autoPendingId ? { ...q, status: 'failed' as QuestionStatus, error: 'Automatic turn interrupted by reload; check ChatGPT before retrying.' } :
           q.status === 'processing' ? { ...q, status: 'pending' as QuestionStatus } : q,
         ),
       }))
@@ -771,61 +780,74 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [currentSession, dispatch],
   )
 
-  /** Hands one question to the extension, which fills the ChatGPT composer. */
+  /** Fills the composer once; submission and completion still require user action. */
   const sendQuestion = useCallback(
     async (id: string, options: { force?: boolean } = {}): Promise<boolean> => {
       const current = currentSession()
-      if (!current) return false
+      if (!current || fillInFlight.current) return false
+      if (current.running && current.filledQuestionId && current.filledQuestionId !== id &&
+          current.questions.some((q) => q.id === current.filledQuestionId && q.status === 'processing')) {
+        toast('info', 'Confirm or pause the current question before inserting another.')
+        return false
+      }
       const question = current.questions.find((q) => q.id === id)
-      if (!question) return false
-
-      // Duplicate guard: the same question is not inserted twice while it is
-      // still waiting in the composer. Resume or "Insert again" forces it.
+      if (!question || ['completed', 'skipped'].includes(question.status)) return false
       if (!options.force && current.filledQuestionId === id && question.status === 'processing') {
         return true
       }
 
       const queue = selectedQuestions(current.questions)
       const index = queue.findIndex((q) => q.id === id)
-      const result = await fillWithExtension({
-        questionId: question.id,
-        questionText: question.text,
-        prompt: buildQuestionPrompt(question, current.instructions),
-        index: index >= 0 ? index + 1 : 1,
-        total: queue.length,
-        force: options.force,
-      })
+      const epoch = ++fillEpoch.current
+      fillInFlight.current = true
+      patchSession({ running: true, activeQuestionId: id }, current.id)
+      try {
+        const result = await fillWithExtension({
+          questionId: question.id,
+          questionText: question.text,
+          prompt: buildQuestionPrompt(question, current.instructions),
+          index: index >= 0 ? index + 1 : 1,
+          total: queue.length,
+          force: options.force,
+        })
 
-      if (!result.ok) {
-        patchSession({ running: false })
-        if (result.missing) {
-          dispatch({
-            type: 'extension',
-            info: { ...mirror.current.extension, connection: 'missing', detail: result.error },
-          })
-          toast(
-            'error',
-            'The QuestionFlow extension is not installed. Load the extension folder in your browser, then refresh.',
-          )
-        } else if (result.error === 'no-chatgpt-tab' || result.error === 'chatgpt-unreachable') {
-          toast('error', 'Open ChatGPT in a tab first, then press Start again.')
-        } else if (result.error === 'composer-not-found') {
-          toast('error', 'ChatGPT is open but its message box was not found. Reload the ChatGPT tab.')
-        } else {
-          toast('error', `The question could not be inserted: ${result.error || 'unknown error'}.`)
+        // Pause/stop invalidates a late acknowledgement; no auto-advance follows it.
+        if (epoch !== fillEpoch.current) return false
+        const latest = currentSession()
+        if (latest?.id !== current.id || latest.activeQuestionId !== id ||
+            !latest.questions.some((q) => q.id === id)) {
+          patchSession({ running: false }, current.id)
+          return false
         }
+        if (!result.ok) {
+          if (result.missing) {
+            dispatch({
+              type: 'extension',
+              info: { ...mirror.current.extension, connection: 'missing', detail: result.error },
+            })
+          }
+          throw new Error(result.error || 'unknown extension error')
+        }
+        dispatch({
+          type: 'question:patch',
+          sessionId: current.id,
+          id,
+          patch: { status: 'processing', error: undefined },
+        })
+        patchSession({ running: true, activeQuestionId: id, filledQuestionId: id }, current.id)
+        if (result.duplicate) toast('info', 'This question is already in the ChatGPT composer.')
+        return true
+      } catch (error) {
+        if (epoch !== fillEpoch.current) return false
+        const detail = error instanceof Error ? error.message : String(error)
+        patchSession({ running: false }, current.id)
+        dispatch({ type: 'question:patch', sessionId: current.id, id,
+          patch: { status: 'failed', error: detail } })
+        toast('error', `Could not confirm the question was inserted: ${detail}. Check ChatGPT before retrying.`)
         return false
+      } finally {
+        fillInFlight.current = false
       }
-
-      dispatch({
-        type: 'question:patch',
-        sessionId: current.id,
-        id,
-        patch: { status: 'processing', error: undefined },
-      })
-      patchSession({ running: true, activeQuestionId: id, filledQuestionId: id })
-      if (result.duplicate) toast('info', 'This question is already in the ChatGPT composer.')
-      return true
     },
     [currentSession, dispatch, patchSession, toast],
   )
@@ -833,8 +855,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const markCompleted = useCallback(
     (id: string) => {
       const current = currentSession()
-      if (!current) return
-      const nextId = nextSelectedId(current.questions, id)
+      if (!current || fillInFlight.current) return
+      const question = current.questions.find((q) => q.id === id)
+      if (!question || ['completed', 'skipped'].includes(question.status)) return
+      // During a run only the acknowledged, currently filled prompt can advance it.
+      if (current.running && (current.filledQuestionId !== id || question.status !== 'processing')) return
+      const nextId = nextActionableId(current.questions, id)
       dispatch({
         type: 'question:patch',
         sessionId: current.id,
@@ -847,7 +873,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (current.running) void sendQuestion(nextId)
       } else {
         patchSession({ running: false })
-        toast('success', 'All selected questions are completed.')
+        const remaining = current.questions.some((q) => q.selected && q.id !== id && !['completed', 'skipped'].includes(q.status))
+        if (remaining) toast('info', 'Earlier questions remain. Press Start to continue.')
+        else toast('success', 'All selected questions are completed or skipped.')
       }
     },
     [currentSession, dispatch, patchSession, sendQuestion, toast],
@@ -896,25 +924,122 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const reusable = Boolean(
       active && active.selected && !['completed', 'skipped'].includes(active.status),
     )
-    const fallback =
-      queue.find((q) => ['pending', 'paused', 'failed'].includes(q.status)) ??
-      queue.find((q) => q.id === firstActionableId(current.questions)) ??
-      queue.find((q) => !['completed', 'skipped'].includes(q.status)) ??
-      queue[0]
-    const targetId = reusable && active ? active.id : fallback.id
+    if (current.running || fillInFlight.current) return
+    const targetId = reusable && active ? active.id : firstActionableId(current.questions)
+    if (!targetId) {
+      toast('info', 'All selected questions are already completed or skipped. Restart explicitly to repeat them.')
+      return
+    }
     void sendQuestion(targetId, { force: true })
   }, [currentSession, sendQuestion, toast])
+
+  // One explicit Auto Start approves the selected prompts as they exist now.
+  // No reply text is fetched: only the extension's turn status is used.
+  const startAutoQueue = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const existing = autoRun.current
+    if (existing) {
+      if (existing.sessionId === current.id && existing.paused && !existing.stopped) {
+        existing.paused = false
+        patchSession({running:true},current.id)
+      }
+      return
+    }
+    if (current.running || fillInFlight.current) return
+    const selected = selectedQuestions(current.questions).filter(q => !['completed','skipped'].includes(q.status))
+    if (!selected.length) { toast('info','No pending questions.'); return }
+    if (selected.some(q => q.status !== 'pending')) {
+      toast('error','Review failed, paused or uncertain questions before starting a new automatic run.')
+      return
+    }
+    if (mirror.current.extension.connection !== 'connected') {
+      toast('error','Reload the updated QuestionFlow extension and website first.')
+      return
+    }
+    const run = {sessionId:current.id,paused:false,stopped:false}
+    const runId = crypto.randomUUID()
+    const planned = selected.map(q => ({id:q.id,prompt:buildQuestionPrompt(q,current.instructions)}))
+    const sleep = (ms:number) => new Promise<void>(resolve => window.setTimeout(resolve,ms))
+    autoRun.current = run
+    fillInFlight.current = true
+    patchSession({running:true,autoMode:true,autoPendingId:undefined},current.id)
+    void (async () => {
+      let tabId: number | undefined
+      let pendingId: string | undefined
+      try {
+        for (const item of planned) {
+          while (run.paused && !run.stopped && currentSession()?.id === run.sessionId) await sleep(250)
+          if (run.stopped || currentSession()?.id !== run.sessionId) break
+          const latest = currentSession()
+          const q = latest?.questions.find(x => x.id === item.id)
+          if (!latest || !q?.selected || q.status !== 'pending' || buildQuestionPrompt(q,latest.instructions) !== item.prompt) {
+            throw new Error('Question or instructions changed during the run. Start again after reviewing.')
+          }
+          pendingId = item.id
+          const token = crypto.randomUUID()
+          patchSession({activeQuestionId:item.id,filledQuestionId:undefined,autoPendingId:item.id},run.sessionId)
+          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,patch:{status:'processing',error:undefined}})
+          // Persist before the external side effect. If persistence fails, do not send.
+          await saveSessions(mirror.current.sessions)
+          if (run.stopped || run.paused || currentSession()?.id !== run.sessionId) {
+            dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,patch:{status:'pending'}})
+            patchSession({autoPendingId:undefined},run.sessionId)
+            pendingId = undefined
+            // No submission occurred; a new explicit Auto Start may safely resume.
+            break
+          }
+          let result = await submitAutomaticTurn({runId,token,sessionId:run.sessionId,questionId:item.id,prompt:item.prompt,tabId})
+          if (!result.ok || result.token !== token || typeof result.tabId !== 'number' ||
+              (tabId !== undefined && tabId !== result.tabId)) throw new Error(result.error || 'Submission not confirmed.')
+          tabId = result.tabId
+          patchSession({filledQuestionId:item.id},run.sessionId)
+          const deadline = Date.now() + 605000
+          while (result.state === 'waiting' || result.state === 'generating') {
+            if (Date.now() >= deadline) throw new Error('Answer completion timed out.')
+            await sleep(1000)
+            result = await readAutomaticTurn({runId,token,tabId})
+            if (!result.ok || result.token !== token || result.tabId !== tabId) throw new Error(result.error || 'Completion not confirmed.')
+          }
+          if (result.state !== 'completed') throw new Error(result.error || 'Answer did not complete.')
+          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,patch:{status:'completed',answeredAt:now(),error:undefined}})
+          patchSession({autoPendingId:undefined},run.sessionId)
+          pendingId = undefined
+          await saveSessions(mirror.current.sessions)
+        }
+        toast('info',run.stopped ? 'Automatic queue stopped; no further prompt was sent.' :
+          currentSession()?.id !== run.sessionId ? 'Automatic queue ended after switching sessions.' :
+          run.paused ? 'Paused before submitting; use Auto Start to continue.' : 'Automatic run ended.')
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        if (pendingId) dispatch({type:'question:patch',sessionId:run.sessionId,id:pendingId,patch:{status:'failed',error:detail}})
+        toast('error',`Automatic queue stopped: ${detail} Check ChatGPT before retrying.`)
+      } finally {
+        patchSession({running:false,autoMode:false,autoPendingId:undefined},run.sessionId)
+        autoRun.current = null
+        fillInFlight.current = false
+        await saveSessions(mirror.current.sessions).catch(() => undefined)
+      }
+    })()
+  }, [currentSession, dispatch, patchSession, toast])
 
   const pauseQueue = useCallback(() => {
     const current = currentSession()
     if (!current) return
+    if (autoRun.current?.sessionId === current.id) {
+      autoRun.current.paused = true
+      patchSession({running:false},current.id)
+      toast('info','Automatic queue paused. The current answer may finish; no next question will be sent until Auto Resume.')
+      return
+    }
     if (!current.running) {
       toast('info', 'The queue is not running.')
       return
     }
+    ++fillEpoch.current
     patchSession({ running: false })
     const active = current.questions.find((q) => q.id === current.activeQuestionId)
-    if (active && active.status === 'processing') {
+    if (active && (active.status === 'processing' || fillInFlight.current)) {
       dispatch({
         type: 'question:patch',
         sessionId: current.id,
@@ -922,12 +1047,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
         patch: { status: 'paused' },
       })
     }
-    toast('info', 'Queue paused. Press Resume to insert the question again.')
+    toast('info', 'Queue paused. Check the ChatGPT composer before resuming; an in-flight insertion may still finish.')
   }, [currentSession, dispatch, patchSession, toast])
 
   const stopQueue = useCallback(() => {
     const current = currentSession()
     if (!current) return
+    if (autoRun.current?.sessionId === current.id) {
+      autoRun.current.stopped = true
+      patchSession({running:false},current.id)
+      toast('info','Stopping after the current turn. No further question will be sent.')
+      return
+    }
+    ++fillEpoch.current
     patchSession({ running: false })
     const active = current.questions.find((q) => q.id === current.activeQuestionId)
     if (active && (active.status === 'paused' || active.status === 'processing')) {
@@ -944,12 +1076,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const skipQuestion = useCallback(() => {
     const current = currentSession()
     if (!current) return
+    if (fillInFlight.current) return
     const id = current.activeQuestionId
     if (!id) {
       toast('info', 'No question is selected.')
       return
     }
-    const nextId = nextSelectedId(current.questions, id)
+    const question = current.questions.find((q) => q.id === id)
+    if (!question || ['completed', 'skipped'].includes(question.status)) return
+    if (current.running && current.filledQuestionId !== id) return
+    const nextId = nextActionableId(current.questions, id)
     dispatch({
       type: 'question:patch',
       sessionId: current.id,
@@ -967,7 +1103,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const retryQuestion = useCallback(
     (id: string) => {
       const current = currentSession()
-      if (!current) return
+      if (!current || fillInFlight.current) return
       dispatch({
         type: 'question:patch',
         sessionId: current.id,
@@ -983,6 +1119,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const restartQueue = useCallback(() => {
     const current = currentSession()
     if (!current) return
+    if (fillInFlight.current) return
     const first = selectedQuestions(current.questions)[0]?.id
     dispatch({
       type: 'session:patch',
@@ -1022,7 +1159,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     (clearAnswers: boolean) => {
       const current = currentSession()
       if (!current) return
-      if (current.running) {
+      if (current.running || fillInFlight.current) {
         toast('error', 'Stop the queue before resetting.')
         return
       }
@@ -1144,6 +1281,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       fillCurrent,
       refreshExtension,
       startQueue,
+      startAutoQueue,
       pauseQueue,
       stopQueue,
       skipQuestion,
@@ -1191,6 +1329,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       fillCurrent,
       refreshExtension,
       startQueue,
+      startAutoQueue,
       pauseQueue,
       stopQueue,
       skipQuestion,

@@ -20,6 +20,7 @@ export function BottomBar() {
     progress,
     activeQuestion,
     startQueue,
+    startAutoQueue,
     pauseQueue,
     stopQueue,
     skipQuestion,
@@ -33,6 +34,7 @@ export function BottomBar() {
   if (!session) return null
 
   const running = session.running
+  const automatic = Boolean(session.autoMode)
   const activeIndex = activeQuestion ? queue.findIndex((q) => q.id === activeQuestion.id) : -1
   const hasQuestions = session.questions.length > 0
   const remaining = progress.pending + progress.paused + progress.failed
@@ -47,7 +49,7 @@ export function BottomBar() {
             <Button
               variant="primary"
               size="sm"
-              disabled={!hasQuestions}
+              disabled={!hasQuestions || (automatic && !running)}
               onClick={() => {
                 if (running) pauseQueue()
                 else if (startLabel === 'Restart') setConfirmRestart(true)
@@ -74,10 +76,22 @@ export function BottomBar() {
             </Button>
 
             <Button
+              variant="soft"
+              size="sm"
+              data-qf-auto-start="true"
+              disabled={!hasQuestions || running}
+              onClick={startAutoQueue}
+              title="Send reviewed questions in order; stop if completion is uncertain"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {automatic ? 'Auto Resume' : 'Auto Start'}
+            </Button>
+
+            <Button
               variant="secondary"
               size="sm"
               onClick={stopQueue}
-              disabled={!running && progress.paused === 0}
+              disabled={!automatic && !running && progress.paused === 0}
               title="Stop the queue"
             >
               <Square className="h-3 w-3" />
@@ -88,7 +102,7 @@ export function BottomBar() {
               variant="secondary"
               size="sm"
               onClick={completeAndNext}
-              disabled={!activeQuestion || activeQuestion.status === 'completed'}
+              disabled={automatic || !activeQuestion || activeQuestion.status === 'completed'}
               title="Confirm this answer and insert the next question"
             >
               <Check className="h-3.5 w-3.5" />
@@ -99,7 +113,7 @@ export function BottomBar() {
               variant="ghost"
               size="sm"
               onClick={skipQuestion}
-              disabled={!activeQuestion || activeQuestion.status === 'completed'}
+              disabled={automatic || !activeQuestion || activeQuestion.status === 'completed'}
               title="Skip the current question"
             >
               <SkipForward className="h-3.5 w-3.5" />
@@ -138,7 +152,7 @@ export function BottomBar() {
                       <span className="font-mono text-ink-2">{progress.total}</span>
                       <span className="mx-1.5 text-line">·</span>
                       <span className="hidden sm:inline">
-                        {running ? 'waiting in ChatGPT' : 'queue idle'}
+                        {automatic ? (running ? 'automatic · waiting for ChatGPT' : 'automatic · paused/stopping') : running ? 'waiting in ChatGPT' : 'queue idle'}
                       </span>
                     </>
                   ) : (
@@ -175,7 +189,7 @@ export function BottomBar() {
             <IconButton
               label="Restart the whole queue"
               onClick={() => setConfirmRestart(true)}
-              disabled={!hasQuestions || running}
+              disabled={!hasQuestions || running || automatic}
               className={cn('border border-line')}
             >
               <RotateCcw className="h-3.5 w-3.5" />

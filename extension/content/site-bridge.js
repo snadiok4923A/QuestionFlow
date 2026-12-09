@@ -62,6 +62,13 @@
     }
   })
 
+  // A new automatic run is authorized only by a real click on the Auto Start control.
+  let autoGrantAt = 0
+  let authorizedRun = null
+  document.addEventListener("click", event => {
+    if (event.isTrusted && event.target?.closest?.("[data-qf-auto-start]")) autoGrantAt = Date.now()
+  }, true)
+
   async function handleRequest(data) {
     try {
       if (data.action === "status") {
@@ -69,6 +76,18 @@
       }
       if (data.action === "fill") {
         return await api.runtime.sendMessage({ type: "QF_FILL", payload: data.payload })
+      }
+      if (data.action === "auto-submit" || data.action === "auto-status") {
+        const runId = data.payload?.runId
+        if (typeof runId !== "string" || !runId) return {ok:false,error:"invalid-run"}
+        if (authorizedRun !== runId) {
+          if (data.action !== "auto-submit" || !autoGrantAt || Date.now()-autoGrantAt > 5000) {
+            return {ok:false,error:"auto-start-requires-user-click"}
+          }
+          authorizedRun = runId
+          autoGrantAt = 0
+        }
+        return await api.runtime.sendMessage({type:data.action === "auto-submit" ? "QF_AUTO_SUBMIT" : "QF_AUTO_STATUS",payload:data.payload})
       }
       if (data.action === "focus") {
         return await api.runtime.sendMessage({ type: "QF_FOCUS" })

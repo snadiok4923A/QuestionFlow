@@ -2,11 +2,10 @@
 
 A small Manifest V3 extension that connects the QuestionFlow website to your open
 ChatGPT tab. It inserts **one question at a time** into the ChatGPT message box and
-does nothing else.
+can optionally submit reviewed questions in the experimental Auto Start mode.
 
 - No API key, no server, no account access.
-- It never reads ChatGPT replies, never presses Send, never touches cookies,
-  storage, `localStorage` or network requests of ChatGPT.
+- It never reads reply text or touches ChatGPT cookies, storage or private network endpoints. Auto Start observes generation controls only.
 - The only data it handles is the question text and instructions that QuestionFlow
   already has on screen.
 
@@ -34,9 +33,22 @@ page  ◀──postMessage── site-bridge ◀──sendResponse────�
 - `popup/` shows both connection states and the queue position, and sends
   Start / Next / Pause / Resume / Stop commands back to the website.
 
-There is no auto-submit: you review the inserted prompt and press Send in ChatGPT
-yourself. The website advances only when you press **Next** (or **Mark answered &
-next**).
+Manual Start retains the original Send and Next workflow.
+
+## Experimental Auto Start (1.1.0)
+
+Reload the updated extension and refresh both tabs. Keep exactly one ChatGPT tab open
+with an empty composer. Review and select the questions in QuestionFlow, then click
+**Auto Start** in its bottom bar. The queue submits one prompt, observes visible
+generation and completion controls, and advances only after a confirmed status and
+a short settling window. Pause/Stop prevents the next submission; an already in-flight
+turn may finish. Resume uses **Auto Resume**. Uncertain turns, missing controls,
+navigation, timeouts or alerts stop the queue without automatic retries.
+Review ChatGPT before retrying any failed or interrupted turn. The feature is local
+and experimental; live-site behavior is not yet verified. Do not bypass service
+limits or restrictions. The old manual mode remains available.
+
+Regression: `node automation/turn-gate.test.mjs` from the repository root.
 
 ## Install — Chrome / Edge / Brave (Load unpacked)
 

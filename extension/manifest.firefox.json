@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "QuestionFlow Companion",
-  "version": "1.0.0",
-  "description": "Inserts QuestionFlow questions into your open ChatGPT tab, one at a time.",
+  "version": "1.1.0",
+  "description": "Inserts reviewed questions and optionally runs a user-started sequential queue.",
   "browser_specific_settings": {
     "gecko": {
       "id": "questionflow-companion@localhost",
