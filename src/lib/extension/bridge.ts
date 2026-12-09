@@ -160,3 +160,28 @@ export function postSiteState(state: SiteState): void {
     // The page is navigating away; the next state push will catch up.
   }
 }
+
+/** Only status metadata returns from the ChatGPT tab; no answer content is read. */
+export interface AutoTurnResult {
+  ok: boolean
+  state?: 'waiting' | 'generating' | 'completed' | 'failed'
+  error?: string
+  token?: string
+  tabId?: number
+}
+export interface AutoTurnRequest {
+  runId: string
+  token: string
+  sessionId: string
+  questionId: string
+  prompt: string
+  tabId?: number
+}
+export async function submitAutomaticTurn(payload: AutoTurnRequest): Promise<AutoTurnResult> {
+  return await request<AutoTurnResult>('auto-submit', payload, 8000) ??
+    {ok:false,error:'submission-unconfirmed-check-chat'}
+}
+export async function readAutomaticTurn(payload: {runId:string;token:string;tabId:number}): Promise<AutoTurnResult> {
+  return await request<AutoTurnResult>('auto-status', payload, 5000) ??
+    {ok:false,error:'completion-unconfirmed-check-chat'}
+}
