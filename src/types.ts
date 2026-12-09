@@ -111,6 +111,8 @@ export interface Session {
   filledQuestionId?: string
   running: boolean
   lastRunAt?: string
+  autoMode?: boolean
+  autoPendingId?: string
 }
 
 export interface AppSettings {
