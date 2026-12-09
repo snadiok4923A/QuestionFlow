@@ -190,6 +190,7 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
   const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"], button[aria-label="Copy"]'
   const autoTurns = new Map()
   const sentQuestions = new Set()
+  const runRoutes = new Map()
   let activeAuto = null
 
   function onScreen(el) {
@@ -217,6 +218,7 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
       clearInterval(turn.timer)
       turn.observer?.disconnect()
       document.removeEventListener("click", turn.onClick, true)
+      if (status.state === "completed") runRoutes.set(turn.runId, turn.route)
       if (activeAuto === turn) activeAuto = null
     }
   }
@@ -256,18 +258,19 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
   async function autoSubmit(payload) {
     const token = payload.token
     const key = payload.sessionId + ":" + payload.questionId
-    if (typeof token !== "string" || !token || !payload.sessionId || !payload.questionId) {
+    if (typeof token !== "string" || !token || !payload.runId || !payload.sessionId || !payload.questionId) {
       return {ok:false,error:"invalid-auto-request"}
     }
     if (autoTurns.has(token)) return snapshotAuto(autoTurns.get(token))
     if (activeAuto || busy()) return {ok:false,error:"another-answer-is-in-progress"}
+    if (runRoutes.has(payload.runId) && runRoutes.get(payload.runId) !== currentRoute()) return {ok:false,error:"conversation-changed"}
     if (sentQuestions.has(key)) return {ok:false,error:"question-already-submitted-check-chat"}
     if (sentQuestions.size >= 2000) return {ok:false,error:"session-safety-limit-check-chat"}
     const composer = findComposer()
     if (!composer || normalize(readComposer(composer))) return {ok:false,error:"composer-not-empty-or-unavailable"}
     const text = payload.prompt
     if (typeof text !== "string" || !text.trim()) return {ok:false,error:"empty-prompt"}
-    const turn = {token,state:"waiting",route:currentRoute(),users:roleTurns("user"),
+    const turn = {token,runId:payload.runId,state:"waiting",route:currentRoute(),users:roleTurns("user"),
       assistants:roleTurns("assistant"),alerts:new Set(shown('[role="alert"]'))}
     activeAuto = turn
     autoTurns.set(token, turn)
