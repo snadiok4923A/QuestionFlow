@@ -186,7 +186,7 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
 
 
   const STOP_SELECTOR = 'button[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop streaming"]'
-  const SEND_SELECTOR = 'button[data-testid="send-button"], button#composer-submit-button[aria-label="Send prompt"], button[aria-label="Send prompt"]'
+  const SEND_SELECTOR = 'button[data-testid="send-button"], button#composer-submit-button[aria-label="Send prompt"], button#composer-submit-button[aria-label="Send message"], button#composer-submit-button[aria-label="Send"], button[aria-label="Send prompt"], button[aria-label="Send message"]'
   const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"]'
   const autoTurns = new Map()
   const sentQuestions = new Set()
@@ -279,10 +279,34 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
         finishAuto(turn,{state:"failed",error:"prompt-insertion-not-confirmed"})
         return snapshotAuto(turn)
       }
-      const button = shown(SEND_SELECTOR).find(el => !el.disabled && el.getAttribute("aria-disabled") !== "true")
-      if (!button || busy() || currentRoute() !== turn.route ||
-          newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
-        finishAuto(turn,{state:"failed",error:"send-not-ready-check-composer"})
+      // A composer update may land before React enables the Send control.
+      // Wait briefly for readiness, never click a disabled or ambiguous control.
+      const readyDeadline = Date.now() + 2500
+      let button = null
+      let reason = "send-control-not-found"
+      while (true) {
+        if (currentRoute() !== turn.route) { reason = "conversation-changed"; break }
+        if (busy()) { reason = "another-answer-is-in-progress"; break }
+        if (newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
+          reason = "conversation-turn-changed"; break
+        }
+        if (shown('[role="alert"]').some(el => !turn.alerts.has(el))) {
+          reason = "page-alert-check-chatgpt"; break
+        }
+        const liveComposer = findComposer()
+        if (!liveComposer || normalize(readComposer(liveComposer)) !== normalize(text)) {
+          reason = "composer-changed-check-chat"; break
+        }
+        const controls = shown(SEND_SELECTOR)
+        const enabled = controls.filter(el => !el.disabled && el.getAttribute("aria-disabled") !== "true")
+        if (enabled.length > 1) { reason = "ambiguous-send-control"; break }
+        if (enabled.length === 1) { button = enabled[0]; break }
+        reason = controls.length ? "send-control-disabled" : "send-control-not-found"
+        if (Date.now() >= readyDeadline) break
+        await sleep(100)
+      }
+      if (!button) {
+        finishAuto(turn,{state:"failed",error:reason})
         return snapshotAuto(turn)
       }
       // At most one click for this question in this tab, even if delivery is uncertain.
