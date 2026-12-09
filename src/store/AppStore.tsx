@@ -32,6 +32,8 @@ import {
   fetchExtensionStatus,
   fillWithExtension,
   postSiteState,
+  submitAutomaticTurn,
+  readAutomaticTurn,
   type ExtensionInfo,
 } from '../lib/extension/bridge'
 
@@ -260,6 +262,7 @@ export interface AppContextValue {
   fillCurrent: () => void
   refreshExtension: () => void
   startQueue: () => void
+  startAutoQueue: () => void
   pauseQueue: () => void
   stopQueue: () => void
   skipQuestion: () => void
@@ -289,6 +292,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const mirror = useRef(state)
   const fillInFlight = useRef(false)
   const fillEpoch = useRef(0)
+  const autoRun = useRef<{sessionId:string;paused:boolean;stopped:boolean} | null>(null)
   const dispatch = useCallback((action: Action) => {
     const next = reducer(mirror.current, action)
     mirror.current = next
@@ -321,7 +325,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       sessions = sessions.map((session) => ({
         ...session,
         running: false,
+        autoMode: false,
+        autoPendingId: undefined,
         questions: session.questions.map((q) =>
+          q.id === session.autoPendingId ? { ...q, status: 'failed' as QuestionStatus, error: 'Automatic turn interrupted by reload; check ChatGPT before retrying.' } :
           q.status === 'processing' ? { ...q, status: 'pending' as QuestionStatus } : q,
         ),
       }))
@@ -926,9 +933,105 @@ export function AppProvider({ children }: { children: ReactNode }) {
     void sendQuestion(targetId, { force: true })
   }, [currentSession, sendQuestion, toast])
 
+  // One explicit Auto Start approves the selected prompts as they exist now.
+  // No reply text is fetched: only the extension's turn status is used.
+  const startAutoQueue = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const existing = autoRun.current
+    if (existing) {
+      if (existing.sessionId === current.id && existing.paused && !existing.stopped) {
+        existing.paused = false
+        patchSession({running:true},current.id)
+      }
+      return
+    }
+    if (current.running || fillInFlight.current) return
+    const selected = selectedQuestions(current.questions).filter(q => !['completed','skipped'].includes(q.status))
+    if (!selected.length) { toast('info','No pending questions.'); return }
+    if (selected.some(q => q.status !== 'pending')) {
+      toast('error','Review failed, paused or uncertain questions before starting a new automatic run.')
+      return
+    }
+    if (mirror.current.extension.connection !== 'connected') {
+      toast('error','Reload the updated QuestionFlow extension and website first.')
+      return
+    }
+    const run = {sessionId:current.id,paused:false,stopped:false}
+    const runId = crypto.randomUUID()
+    const planned = selected.map(q => ({id:q.id,prompt:buildQuestionPrompt(q,current.instructions)}))
+    const sleep = (ms:number) => new Promise<void>(resolve => window.setTimeout(resolve,ms))
+    autoRun.current = run
+    fillInFlight.current = true
+    patchSession({running:true,autoMode:true,autoPendingId:undefined},current.id)
+    void (async () => {
+      let tabId: number | undefined
+      let pendingId: string | undefined
+      try {
+        for (const item of planned) {
+          while (run.paused && !run.stopped && currentSession()?.id === run.sessionId) await sleep(250)
+          if (run.stopped || currentSession()?.id !== run.sessionId) break
+          const latest = currentSession()
+          const q = latest?.questions.find(x => x.id === item.id)
+          if (!latest || !q?.selected || q.status !== 'pending' || buildQuestionPrompt(q,latest.instructions) !== item.prompt) {
+            throw new Error('Question or instructions changed during the run. Start again after reviewing.')
+          }
+          pendingId = item.id
+          const token = crypto.randomUUID()
+          patchSession({activeQuestionId:item.id,filledQuestionId:undefined,autoPendingId:item.id},run.sessionId)
+          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,patch:{status:'processing',error:undefined}})
+          // Persist before the external side effect. If persistence fails, do not send.
+          await saveSessions(mirror.current.sessions)
+          if (run.stopped || run.paused || currentSession()?.id !== run.sessionId) {
+            dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,patch:{status:'pending'}})
+            patchSession({autoPendingId:undefined},run.sessionId)
+            pendingId = undefined
+            // No submission occurred; a new explicit Auto Start may safely resume.
+            break
+          }
+          let result = await submitAutomaticTurn({runId,token,sessionId:run.sessionId,questionId:item.id,prompt:item.prompt,tabId})
+          if (!result.ok || result.token !== token || typeof result.tabId !== 'number' ||
+              (tabId !== undefined && tabId !== result.tabId)) throw new Error(result.error || 'Submission not confirmed.')
+          tabId = result.tabId
+          patchSession({filledQuestionId:item.id},run.sessionId)
+          const deadline = Date.now() + 605000
+          while (result.state === 'waiting' || result.state === 'generating') {
+            if (Date.now() >= deadline) throw new Error('Answer completion timed out.')
+            await sleep(1000)
+            result = await readAutomaticTurn({runId,token,tabId})
+            if (!result.ok || result.token !== token || result.tabId !== tabId) throw new Error(result.error || 'Completion not confirmed.')
+          }
+          if (result.state !== 'completed') throw new Error(result.error || 'Answer did not complete.')
+          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,patch:{status:'completed',answeredAt:now(),error:undefined}})
+          patchSession({autoPendingId:undefined},run.sessionId)
+          pendingId = undefined
+          await saveSessions(mirror.current.sessions)
+        }
+        toast('info',run.stopped ? 'Automatic queue stopped; no further prompt was sent.' :
+          currentSession()?.id !== run.sessionId ? 'Automatic queue ended after switching sessions.' :
+          run.paused ? 'Paused before submitting; use Auto Start to continue.' : 'Automatic run ended.')
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        if (pendingId) dispatch({type:'question:patch',sessionId:run.sessionId,id:pendingId,patch:{status:'failed',error:detail}})
+        toast('error',`Automatic queue stopped: ${detail} Check ChatGPT before retrying.`)
+      } finally {
+        patchSession({running:false,autoMode:false,autoPendingId:undefined},run.sessionId)
+        autoRun.current = null
+        fillInFlight.current = false
+        await saveSessions(mirror.current.sessions).catch(() => undefined)
+      }
+    })()
+  }, [currentSession, dispatch, patchSession, toast])
+
   const pauseQueue = useCallback(() => {
     const current = currentSession()
     if (!current) return
+    if (autoRun.current?.sessionId === current.id) {
+      autoRun.current.paused = true
+      patchSession({running:false},current.id)
+      toast('info','Automatic queue paused. The current answer may finish; no next question will be sent until Auto Resume.')
+      return
+    }
     if (!current.running) {
       toast('info', 'The queue is not running.')
       return
@@ -950,6 +1053,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const stopQueue = useCallback(() => {
     const current = currentSession()
     if (!current) return
+    if (autoRun.current?.sessionId === current.id) {
+      autoRun.current.stopped = true
+      patchSession({running:false},current.id)
+      toast('info','Stopping after the current turn. No further question will be sent.')
+      return
+    }
     ++fillEpoch.current
     patchSession({ running: false })
     const active = current.questions.find((q) => q.id === current.activeQuestionId)
@@ -1050,7 +1159,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     (clearAnswers: boolean) => {
       const current = currentSession()
       if (!current) return
-      if (current.running) {
+      if (current.running || fillInFlight.current) {
         toast('error', 'Stop the queue before resetting.')
         return
       }
@@ -1172,6 +1281,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       fillCurrent,
       refreshExtension,
       startQueue,
+      startAutoQueue,
       pauseQueue,
       stopQueue,
       skipQuestion,
@@ -1219,6 +1329,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       fillCurrent,
       refreshExtension,
       startQueue,
+      startAutoQueue,
       pauseQueue,
       stopQueue,
       skipQuestion,
