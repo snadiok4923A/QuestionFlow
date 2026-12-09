@@ -143,6 +143,27 @@ async function fill(payload) {
   return result || { ok: false, error: "no-response" }
 }
 
+// First automatic request requires a single ChatGPT tab; subsequent ones stay pinned.
+async function autoRequest(type, payload, sender) {
+  let source
+  try { source = new URL(sender.url || "") } catch { return {ok:false,error:"invalid-site-origin"} }
+  if (source.protocol !== "http:" || !["localhost","127.0.0.1"].includes(source.hostname) ||
+      !["/","/QuestionFlow","/QuestionFlow/"].includes(source.pathname) || sender.frameId !== 0) {
+    return {ok:false,error:"invalid-site-origin"}
+  }
+  const tabs = await api.tabs.query({url:CHATGPT_PATTERNS})
+  const chat = typeof payload.tabId === "number" ? tabs.find(t => t.id === payload.tabId) :
+    type === "QF_AUTO_SUBMIT" && tabs.length === 1 ? tabs[0] : null
+  if (!chat || typeof chat.id !== "number") return {ok:false,error:"open-exactly-one-chatgpt-tab-or-restore-original"}
+  if (type === "QF_AUTO_SUBMIT" && !(await ensureChatScript(chat))) return {ok:false,error:"chatgpt-unreachable"}
+  try {
+    const result = await api.tabs.sendMessage(chat.id,{type,payload})
+    return result ? {...result,tabId:chat.id} : {ok:false,error:"no-confirmation-check-chat"}
+  } catch {
+    return {ok:false,error:"chatgpt-unreachable-check-chat"}
+  }
+}
+
 async function sendCommand(command) {
   const site = await findTab(SITE_PATTERNS)
   if (!site) return { ok: false, error: "no-site-tab" }
@@ -197,6 +218,10 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   switch (message.type) {
     case "QF_STATUS":
       respond(status())
+      return true
+    case "QF_AUTO_SUBMIT":
+    case "QF_AUTO_STATUS":
+      respond(autoRequest(message.type,message.payload || {},sender))
       return true
     case "QF_FILL":
       respond(fill(message.payload || {}))
