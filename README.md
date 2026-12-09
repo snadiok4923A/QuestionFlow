@@ -38,10 +38,19 @@ provider by the website, and generated answers stay in your ChatGPT conversation
 | Tests | Vitest | Extraction, prompt builder and queue logic |
 
 Everything runs in the browser. Nothing is uploaded to a QuestionFlow server, and the
-website never calls an AI provider. The optional Python/FastAPI backend suggested in
-the original brief was not used: ThoughtFlow is a pure client-side React app and
-document processing stays local (pdf.js + Tesseract WASM instead of PyMuPDF; IndexedDB
-instead of SQLite).
+website never calls an AI provider. Document processing stays local (pdf.js +
+Tesseract WASM; IndexedDB instead of SQLite).
+
+### Local question model
+
+PDF files with a text layer go through a small document-aware model trained in
+[`ml/`](ml/): 59 line features (numbering, context, indentation, page position)
+and a 12 kB logistic regression that runs in TypeScript, offline. It labels each
+line as a question start, continuation, MCQ option, answer, header, index and so
+on, then joins question lines into complete blocks. Scanned pages, DOCX and TXT
+still use the rule-based extractor in `src/lib/extract/`, which is also the
+fallback. Training, evaluation and the measured limits are in
+[`ml/REPORT.md`](ml/REPORT.md).
 
 ---
 
@@ -58,7 +67,7 @@ Other scripts:
 
 ```bash
 npm run build      # typecheck (tsc -b) + production bundle
-npm test           # Vitest: extraction, prompt and queue suites (34 tests)
+npm test           # Vitest: extraction, document model, prompt and queue suites (40 tests)
 npm run preview    # serve the production build on :4173
 ```
 

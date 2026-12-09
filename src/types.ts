@@ -16,9 +16,22 @@ export type QuestionStatus =
 
 export type DocKind = 'pdf' | 'docx' | 'txt' | 'text'
 
+export interface PageLine {
+  text: string
+  /** Page fractions, 0..1, measured from the top-left corner. */
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+  /** 0..100 when the line came from OCR. */
+  confidence?: number
+}
+
 export interface PageText {
   page: number
   text: string
+  /** Line boxes when the PDF has a text layer. Used by the local model. */
+  lines?: PageLine[]
 }
 
 export interface DocInfo {
