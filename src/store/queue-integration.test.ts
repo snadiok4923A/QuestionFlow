@@ -35,13 +35,18 @@ function fixture(statuses: QuestionStatus[]): Session {
     })),
   }
 }
-async function mount(statuses: QuestionStatus[]) {
-  vi.mocked(loadSessions).mockResolvedValue([fixture(statuses)])
+async function mountSaved(sessions: Session[]) {
+  vi.mocked(loadSessions).mockResolvedValue(sessions)
   await act(async () => {
     root.render(createElement(AppProvider, { children: createElement(Probe) }))
     await flush()
   })
   expect(app.state.ready).toBe(true)
+}
+
+async function mount(statuses: QuestionStatus[]) {
+  await mountSaved([fixture(statuses)])
+  await act(async () => { app.selectSession('session-test') })
 }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
@@ -100,5 +105,42 @@ describe('user-confirmed composer queue', () => {
     await act(async () => { app.startQueue(); await flush() })
     expect(vi.mocked(fillWithExtension).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1', 'q4'])
     expect(app.session?.running).toBe(false)
+  })
+})
+
+describe('blank startup workspace', () => {
+  it('opens a blank workspace while preserving the saved PDF and questions in history', async () => {
+    const saved = {
+      ...fixture(['completed', 'pending']),
+      doc: { name: 'old-paper.pdf', kind: 'pdf' as const, size: 100, addedAt: '' },
+    }
+    await mountSaved([saved])
+    expect(app.state.view).toBe('upload')
+    expect(app.session?.id).not.toBe(saved.id)
+    expect(app.session?.doc).toBeUndefined()
+    expect(app.session?.questions).toEqual([])
+    expect(app.queue).toEqual([])
+    expect(app.activeQuestion).toBeNull()
+    expect(app.state.sessions.find(s => s.id === saved.id)?.doc?.name).toBe('old-paper.pdf')
+    await act(async () => { app.selectSession(saved.id) })
+    expect(app.session?.doc?.name).toBe('old-paper.pdf')
+    expect(app.session?.questions.map(q => q.status)).toEqual(['completed', 'pending'])
+  })
+
+  it('reuses an untouched blank default session instead of creating duplicates', async () => {
+    const blank: Session = {
+      ...fixture([]), id: 'empty-startup', name: 'New session', activeQuestionId: undefined,
+    }
+    await mountSaved([fixture(['pending']), blank])
+    expect(app.session?.id).toBe(blank.id)
+    expect(app.state.sessions).toHaveLength(2)
+    expect(app.queue).toEqual([])
+  })
+
+  it('starts with one empty session on a fresh install', async () => {
+    await mountSaved([])
+    expect(app.state.sessions).toHaveLength(1)
+    expect(app.session?.doc).toBeUndefined()
+    expect(app.session?.questions).toEqual([])
   })
 })
