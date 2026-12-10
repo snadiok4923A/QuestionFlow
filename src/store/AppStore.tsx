@@ -332,12 +332,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
           q.status === 'processing' ? { ...q, status: 'pending' as QuestionStatus } : q,
         ),
       }))
-      if (sessions.length === 0) sessions = [createSession('First session')]
       if (cancelled) return
+      // Start on a blank workspace. Saved documents remain accessible in History.
+      // Reuse an untouched default session rather than adding one on every reload.
+      let startup = sessions.find((s) =>
+        (s.name === 'New session' || s.name === 'First session') &&
+        !s.doc && s.questions.length === 0 && !s.activeQuestionId && !s.filledQuestionId &&
+        Object.keys(DEFAULT_INSTRUCTIONS).every((key) =>
+          s.instructions[key as keyof InstructionConfig] === DEFAULT_INSTRUCTIONS[key as keyof InstructionConfig]),
+      )
+      if (!startup) {
+        startup = createSession(sessions.length ? 'New session' : 'First session')
+        sessions = [startup, ...sessions]
+      }
       dispatch({
         type: 'hydrate',
         sessions,
-        activeId: sessions[0].id,
+        activeId: startup.id,
         settings,
       })
     })()
