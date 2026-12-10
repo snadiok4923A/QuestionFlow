@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { extractQuestions, extractMarks } from './extract'
+import { extractQuestionsSmart } from './smart'
 import { findDuplicateGroups, similarity } from './duplicates'
 import { normalizeText, removeRepeatedMargins, splitInlineQuestions } from './normalize'
 import { parseMarker, startsWithQuestionWord } from './patterns'
@@ -243,5 +244,28 @@ describe('duplicate detection', () => {
   it('does not group distinct questions', () => {
     expect(findDuplicateGroups(['What is IaaS?', 'What is PaaS?'])).toHaveLength(0)
     expect(similarity('abc', 'abc')).toBe(1)
+  })
+})
+
+describe('cover credits in smart extraction', () => {
+  it('drops an OCR cover credit without losing the numbered questions on later pages', () => {
+    const questions = extractQuestionsSmart([
+      page('• For CSE and AIML - Debkanta Study Zone', 1),
+      page('1. Define cloud computing.\n2. Explain the NIST model.', 2),
+    ])
+    expect(questions.map(q => q.text)).toEqual(['Define cloud computing.', 'Explain the NIST model.'])
+  })
+
+  it('preserves real first-page questions and unnumbered topic prompts', () => {
+    const questions = extractQuestionsSmart([
+      page('• Advantages of cloud computing\n• For CSE and AIML, what is a study zone?', 1),
+      page('1. Define virtualization.', 2),
+    ])
+    expect(questions.some(q => q.text.includes('Advantages of cloud computing'))).toBe(true)
+    expect(questions.some(q => q.text.includes('what is a study zone?'))).toBe(true)
+  })
+
+  it('does not treat a standalone unnumbered document as a cover', () => {
+    expect(extractQuestionsSmart([page('• For CSE and AIML - Debkanta Study Zone')])).toHaveLength(1)
   })
 })
