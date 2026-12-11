@@ -271,6 +271,7 @@ export interface AppContextValue {
   nextQuestion: () => void
   previousQuestion: () => void
   resetStatuses: (clearAnswers: boolean) => void
+  resetInterruptedQuestions: () => void
   isRunning: () => boolean
 }
 
@@ -961,7 +962,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const selected = selectedQuestions(current.questions).filter(q => !['completed','skipped'].includes(q.status))
     if (!selected.length) { toast('info','No pending questions.'); return }
     if (selected.some(q => q.status !== 'pending')) {
-      toast('error','Review failed, paused or uncertain questions before starting a new automatic run.')
+      toast('error','Review interrupted questions in ChatGPT, then use Reset interrupted before Auto Start.')
       return
     }
     if (mirror.current.extension.connection !== 'connected') {
@@ -1193,6 +1194,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [currentSession, dispatch, toast],
   )
 
+  // Called only after explicit confirmation that these questions were not answered.
+  // Do not resend here or change completed/skipped questions or stored notes.
+  const resetInterruptedQuestions = useCallback(() => {
+    const current = currentSession()
+    if (!current || current.running || fillInFlight.current || autoRun.current) {
+      toast('error', 'Stop the queue before resetting interrupted questions.')
+      return
+    }
+    const interrupted = current.questions.filter(q =>
+      q.selected && ['failed', 'paused', 'processing'].includes(q.status))
+    if (!interrupted.length) return
+    const ids = new Set(interrupted.map(q => q.id))
+    const questions = current.questions.map(q => ids.has(q.id)
+      ? { ...q, status: 'pending' as QuestionStatus, error: undefined, answeredAt: undefined }
+      : q)
+    patchSession({
+      questions,
+      activeQuestionId: firstActionableId(questions),
+      filledQuestionId: undefined,
+      autoPendingId: undefined,
+    }, current.id)
+    toast('success', `${interrupted.length} interrupted question(s) reset. Press Auto Start when ready.`)
+  }, [currentSession, patchSession, toast])
+
   const isRunning = useCallback(() => Boolean(currentSession()?.running), [currentSession])
 
   const refreshExtension = useCallback(async () => {
@@ -1301,6 +1326,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       nextQuestion,
       previousQuestion,
       resetStatuses,
+      resetInterruptedQuestions,
       isRunning,
     }),
     [
@@ -1349,6 +1375,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       nextQuestion,
       previousQuestion,
       resetStatuses,
+      resetInterruptedQuestions,
       isRunning,
     ],
   )
