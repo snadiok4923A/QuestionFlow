@@ -186,7 +186,30 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
 
 
   const STOP_SELECTOR = 'button[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop streaming"]'
-  const SEND_SELECTOR = 'button[data-testid="send-button"], button#composer-submit-button[aria-label="Send prompt"], button[aria-label="Send prompt"]'
+  // Match only explicit Send controls, not a generic composer button (which can be voice/stop).
+  const SEND_SELECTOR = 'button[data-testid="send-button"], button[data-testid="composer-send-button"], button[aria-label="Send prompt" i], button[aria-label="Send message" i], button[aria-label="Send" i], button[title="Send prompt" i], button[title="Send message" i], button[title="Send" i], button#composer-submit-button[type="submit"]'
+  function isSendControl(button) {
+    const label = [button.getAttribute("aria-label"), button.getAttribute("title"), button.getAttribute("data-testid")].filter(Boolean).join(" ")
+    if (/stop|voice|microphone|dictat|record|cancel/i.test(label)) return false
+    if (button.id === "composer-submit-button" && button.type === "submit") {
+      // The shared composer id is not sufficient: require a Send identifier
+      // or an unlabeled submit button explicitly associated with the composer.
+      return /send/i.test(label) || !label.trim()
+    }
+    return true
+  }
+
+  function describeComposerControls(composer) {
+    const form = composer.closest("form")
+    const root = form || composer.closest('[data-testid="composer"]')
+    if (!root) return "composer-container-not-found"
+    return Array.from(root.querySelectorAll("button")).filter(onScreen).slice(-12).map(el =>
+      ["id", "data-testid", "aria-label", "title", "type"].map(attr => {
+        const value = el.getAttribute(attr)
+        return value ? attr + "=" + value.slice(0, 70) : ""
+      }).filter(Boolean).join(" ")
+    ).filter(Boolean).join(" | ").slice(0, 650) || "no-visible-button-metadata"
+  }
   const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"]'
   const autoTurns = new Map()
   const sentQuestions = new Set()
@@ -279,10 +302,34 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
         finishAuto(turn,{state:"failed",error:"prompt-insertion-not-confirmed"})
         return snapshotAuto(turn)
       }
-      const button = shown(SEND_SELECTOR).find(el => !el.disabled && el.getAttribute("aria-disabled") !== "true")
-      if (!button || busy() || currentRoute() !== turn.route ||
-          newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
-        finishAuto(turn,{state:"failed",error:"send-not-ready-check-composer"})
+      // A composer update may land before React enables the Send control.
+      // Wait briefly for readiness, never click a disabled or ambiguous control.
+      const readyDeadline = Date.now() + 2500
+      let button = null
+      let reason = "send-control-not-found"
+      while (true) {
+        if (currentRoute() !== turn.route) { reason = "conversation-changed"; break }
+        if (busy()) { reason = "another-answer-is-in-progress"; break }
+        if (newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
+          reason = "conversation-turn-changed"; break
+        }
+        if (shown('[role="alert"]').some(el => !turn.alerts.has(el))) {
+          reason = "page-alert-check-chatgpt"; break
+        }
+        const liveComposer = findComposer()
+        if (!liveComposer || normalize(readComposer(liveComposer)) !== normalize(text)) {
+          reason = "composer-changed-check-chat"; break
+        }
+        const controls = shown(SEND_SELECTOR).filter(isSendControl)
+        const enabled = controls.filter(el => !el.disabled && el.getAttribute("aria-disabled") !== "true")
+        if (enabled.length > 1) { reason = "ambiguous-send-control"; break }
+        if (enabled.length === 1) { button = enabled[0]; break }
+        reason = controls.length ? "send-control-disabled" : "send-control-not-found"
+        if (Date.now() >= readyDeadline) break
+        await sleep(100)
+      }
+      if (!button) {
+        finishAuto(turn,{state:"failed",error:reason === "send-control-not-found" ? reason + " [" + describeComposerControls(composer) + "]" : reason})
         return snapshotAuto(turn)
       }
       // At most one click for this question in this tab, even if delivery is uncertain.
