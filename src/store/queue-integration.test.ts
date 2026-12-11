@@ -144,3 +144,19 @@ describe('blank startup workspace', () => {
     expect(app.session?.questions).toEqual([])
   })
 })
+
+describe('interrupted question recovery', () => {
+  it('resets only selected interrupted items, preserving notes and terminal items without sending', async () => {
+    const saved = fixture(['completed', 'failed', 'paused', 'skipped', 'failed', 'pending'])
+    saved.questions[0].answer = 'Existing completed note'
+    saved.questions[1].answer = 'Existing draft note'
+    saved.questions[4].selected = false
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id); app.resetInterruptedQuestions() })
+    expect(app.session?.questions.map(q => q.status)).toEqual(['completed', 'pending', 'pending', 'skipped', 'failed', 'pending'])
+    expect(app.session?.questions[0].answer).toBe('Existing completed note')
+    expect(app.session?.questions[1].answer).toBe('Existing draft note')
+    expect(app.session?.activeQuestionId).toBe('q2')
+    expect(fillWithExtension).not.toHaveBeenCalled()
+  })
+})
