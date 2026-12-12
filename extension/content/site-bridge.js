@@ -150,7 +150,7 @@
 
   function onRuntimeMessage(message, sender, sendResponse) {
     if (!message || disconnected || !runtimeAlive()) return
-    if (message.type === "QF_SITE_PING") {
+    if (message.type === "QF_SITE_PING_V2") {
       const ready = announce()
       sendResponse({ ok: ready, bridgeId, protocol: 2 })
       return
