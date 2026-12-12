@@ -114,9 +114,7 @@ export function extensionInstalled(): boolean {
 }
 
 export async function fetchExtensionStatus(): Promise<ExtensionInfo> {
-  if (!extensionInstalled()) {
-    return { connection: 'missing', chatGptOpen: false, chatGptReady: false }
-  }
+  // Probe even before READY arrives; a repaired content script can answer.
   const result = await request<{
     ok?: boolean
     version?: string
@@ -126,8 +124,10 @@ export async function fetchExtensionStatus(): Promise<ExtensionInfo> {
     detail?: string
   }>('status')
   if (!result?.ok) {
+    installed = false
     return { connection: 'missing', chatGptOpen: false, chatGptReady: false }
   }
+  installed = true
   return {
     connection: 'connected',
     version: result.version,
