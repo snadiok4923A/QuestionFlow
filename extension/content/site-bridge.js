@@ -9,9 +9,10 @@
 (function () {
   const api = globalThis.browser ?? globalThis.chrome
   // A repeated injection must use the already initialized bridge.
-  if (globalThis.__qfSiteBridge?.announce) {
-    globalThis.__qfSiteBridge.announce()
-    return
+  try {
+    if (globalThis.__qfSiteBridge?.announce?.()) return
+  } catch {
+    // An old isolated-world bridge cannot be reused after extension reload.
   }
 
   const REQUEST = "questionflow:request"
@@ -55,13 +56,13 @@
   function disconnect() {
     if (disconnected) return
     disconnected = true
-    window.removeEventListener("message", onPageMessage)
-    window.removeEventListener("pageshow", onPageShow)
-    window.removeEventListener("pagehide", clearReady)
-    document.removeEventListener("click", onClick, true)
+    try { window.removeEventListener("message", onPageMessage) } catch {}
+    try { window.removeEventListener("pageshow", onPageShow) } catch {}
+    try { window.removeEventListener("pagehide", clearReady) } catch {}
+    try { document.removeEventListener("click", onClick, true) } catch {}
     try { api.runtime.onMessage.removeListener(onRuntimeMessage) } catch {}
-    clearReady()
-    if (globalThis.__qfSiteBridge === bridge) delete globalThis.__qfSiteBridge
+    try { clearReady() } catch {}
+    try { if (globalThis.__qfSiteBridge === bridge) delete globalThis.__qfSiteBridge } catch {}
   }
 
   function invalidated(error) {
@@ -69,10 +70,11 @@
   }
 
   function announce() {
-    if (disconnected || !runtimeAlive()) { disconnect(); return }
+    if (disconnected || !runtimeAlive()) { disconnect(); return false }
     document.documentElement.setAttribute("data-questionflow-bridge-id", bridgeId)
     document.documentElement.setAttribute("data-questionflow-extension", "ready")
     post({ source: READY, version: version() })
+    return true
   }
 
   function onPageShow(event) {
@@ -143,8 +145,13 @@
     }
   }
 
-  function onRuntimeMessage(message) {
-    if (!message) return
+  function onRuntimeMessage(message, sender, sendResponse) {
+    if (!message || disconnected || !runtimeAlive()) return
+    if (message.type === "QF_SITE_PING") {
+      const ready = announce()
+      sendResponse({ ok: ready, bridgeId })
+      return
+    }
     if (message.type === "QF_COMMAND" && typeof message.command === "string") {
       post({ source: COMMAND, command: message.command })
     }
