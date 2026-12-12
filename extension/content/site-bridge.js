@@ -10,20 +10,20 @@
   const api = globalThis.browser ?? globalThis.chrome
   // A repeated injection must use the already initialized bridge.
   try {
-    if (globalThis.__qfSiteBridge?.announce?.()) return
+    if (globalThis.__qfSiteBridge?.protocol === 2 && globalThis.__qfSiteBridge.announce?.()) return
   } catch {
     // An old isolated-world bridge cannot be reused after extension reload.
   }
 
-  const REQUEST = "questionflow:request"
-  const RESPONSE = "questionflow:response"
+  const REQUEST = "questionflow:v2:request"
+  const RESPONSE = "questionflow:v2:response"
   const READY = "questionflow:ready"
-  const STATE = "questionflow:state"
+  const STATE = "questionflow:v2:state"
   const COMMAND = "questionflow:command"
 
   function post(message) {
     try {
-      window.postMessage(message, window.location.origin)
+      window.postMessage({ ...message, bridgeId, protocol: 2 }, window.location.origin)
     } catch {
       /* page is navigating away */
     }
@@ -39,7 +39,7 @@
 
   const bridgeId = crypto.randomUUID()
   let disconnected = false
-  const bridge = { announce }
+  const bridge = { announce, protocol: 2 }
   globalThis.__qfSiteBridge = bridge
 
   function runtimeAlive() {
@@ -51,6 +51,7 @@
     if (root.getAttribute("data-questionflow-bridge-id") !== bridgeId) return
     root.removeAttribute("data-questionflow-extension")
     root.removeAttribute("data-questionflow-bridge-id")
+    root.removeAttribute("data-questionflow-protocol")
   }
 
   function disconnect() {
@@ -73,6 +74,7 @@
     if (disconnected || !runtimeAlive()) { disconnect(); return false }
     document.documentElement.setAttribute("data-questionflow-bridge-id", bridgeId)
     document.documentElement.setAttribute("data-questionflow-extension", "ready")
+    document.documentElement.setAttribute("data-questionflow-protocol", "2")
     post({ source: READY, version: version() })
     return true
   }
@@ -111,7 +113,7 @@
       if (data.action === "focus") {
         return await api.runtime.sendMessage({ type: "QF_FOCUS" })
       }
-      return { ok: false, error: "unknown-action" }
+      return { ok: false, error: "unknown-action:" + String(data.action).slice(0, 80) }
     } catch (error) {
       if (invalidated(error)) disconnect()
       return { ok: false, error: (error && error.message) || "extension-unavailable" }
@@ -131,11 +133,12 @@
     if (disconnected || !runtimeAlive()) { disconnect(); return }
     if (event.source !== window || event.origin !== window.location.origin) return
     const data = event.data
-    if (!data || typeof data.source !== "string") return
+    if (!data || typeof data.source !== "string" || data.protocol !== 2) return
+    if (document.documentElement.getAttribute("data-questionflow-bridge-id") !== bridgeId) return
 
     if (data.source === REQUEST && typeof data.id === "string") {
       handleRequest(data).then((result) => {
-        if (!disconnected) post({ source: RESPONSE, id: data.id, data: result })
+        if (!disconnected && document.documentElement.getAttribute("data-questionflow-bridge-id") === bridgeId) post({ source: RESPONSE, id: data.id, data: result })
       })
       return
     }
@@ -149,7 +152,7 @@
     if (!message || disconnected || !runtimeAlive()) return
     if (message.type === "QF_SITE_PING") {
       const ready = announce()
-      sendResponse({ ok: ready, bridgeId })
+      sendResponse({ ok: ready, bridgeId, protocol: 2 })
       return
     }
     if (message.type === "QF_COMMAND" && typeof message.command === "string") {
