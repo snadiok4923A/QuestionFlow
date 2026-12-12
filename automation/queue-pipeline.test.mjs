@@ -270,5 +270,107 @@ function finishTurn(world, assistantId, { keepStop = false, text = 'Finished ans
   assert.match(String(failed.error), /service-restriction/)
 }
 
-console.log('PASS: mocked ChatGPT pipeline — five questions, provisional address, duplicate nodes, delayed finish, switch, reload recovery, Enter fallback, service limit')
+// 7. Current turn-section layout: <section data-turn> turns and the action bar
+//    uses the .turn-action-controls class instead of the old testids.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  const doc = world.window.document
+  const prompt = 'Question one: explain DNS'
+  const ids = { sessionId: 's-section', questionId: 'q1' }
+  const accepted = await submit(world, { runId: 'run-section', token: 'section-1', prompt, ...ids })
+  assert.equal(accepted.ok, true)
+  const user = doc.createElement('section')
+  user.setAttribute('data-testid', 'conversation-turn-2')
+  user.setAttribute('data-turn', 'user')
+  user.textContent = 'You said: ' + prompt
+  doc.getElementById('turns').appendChild(user)
+  stopButton(world, true)
+  world.composer().textContent = ''
+  const reply = doc.createElement('section')
+  reply.setAttribute('data-testid', 'conversation-turn-3')
+  reply.setAttribute('data-turn', 'assistant')
+  reply.textContent = 'Finished answer'
+  const bar = doc.createElement('div')
+  bar.className = 'turn-action-controls'
+  const copy = doc.createElement('button')
+  copy.textContent = 'Copy'
+  bar.appendChild(copy)
+  reply.appendChild(bar)
+  doc.getElementById('turns').appendChild(reply)
+  await sleep(300)
+  const early = await status(world, 'section-1', ids)
+  assert.equal(early.state, 'generating', 'a visible Stop control still means generating')
+  stopButton(world, false)
+  const done = await waitState(world, 'section-1', 'completed', 9000, ids)
+  assert.equal(done.error, undefined, 'a turn-section reply completes')
+}
+
+// 8. 2026-11 app shell: no data-message-author-role, role only in the content
+//    search unit key, reply footer inside [data-turn-key]. The composer also
+//    shows placeholder text, which must not block completion.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  const doc = world.window.document
+  const prompt = 'Question one: explain TLS'
+  const ids = { sessionId: 's-unit', questionId: 'q1' }
+  const accepted = await submit(world, { runId: 'run-unit', token: 'unit-1', prompt, ...ids })
+  assert.equal(accepted.ok, true)
+  const unitTurn = (role, key, text, withActions) => {
+    const wrapper = doc.createElement('div')
+    wrapper.setAttribute('data-turn-key', key + '-wrap')
+    const unit = doc.createElement('div')
+    unit.setAttribute('data-content-search-unit-key', key + ':0:' + role)
+    unit.textContent = text
+    wrapper.appendChild(unit)
+    if (withActions) {
+      const footer = doc.createElement('div')
+      footer.className = 'turn-action-controls'
+      const copy = doc.createElement('button')
+      copy.setAttribute('aria-label', 'Copy')
+      copy.textContent = 'Copy'
+      footer.appendChild(copy)
+      wrapper.appendChild(footer)
+    }
+    doc.getElementById('turns').appendChild(wrapper)
+    return unit
+  }
+  unitTurn('user', 'turn-1', prompt, false)
+  stopButton(world, true)
+  world.composer().textContent = 'Ask anything'
+  unitTurn('assistant', 'turn-2', 'Finished answer', true)
+  await sleep(300)
+  const early = await status(world, 'unit-1', ids)
+  assert.equal(early.state, 'generating')
+  stopButton(world, false)
+  const done = await waitState(world, 'unit-1', 'completed', 9000, ids)
+  assert.equal(done.error, undefined, 'a unit-key reply completes even with composer placeholder text')
+}
+
+// 9. A finished page whose action bar never renders stops quickly with a stall
+//    reason that names the missing condition, not an endless Processing state.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  const prompt = 'Question one'
+  const ids = { sessionId: 's-stall', questionId: 'q1' }
+  await submit(world, { runId: 'run-stall', token: 'stall-1', prompt, ...ids })
+  await sendTurn(world, { userId: 'st-u1', prompt, url: 'https://chatgpt.com/c/stall-1' })
+  await sleep(250)
+  stopButton(world, false)
+  // A reply without any response action control.
+  const article = world.window.document.createElement('article')
+  article.setAttribute('data-testid', 'conversation-turn-9')
+  const reply = world.window.document.createElement('div')
+  reply.setAttribute('data-message-author-role', 'assistant')
+  reply.setAttribute('data-message-id', 'st-a1')
+  reply.textContent = 'Unverified answer'
+  article.appendChild(reply)
+  world.window.document.getElementById('turns').appendChild(article)
+  await sleep(400)
+  const waiting = await status(world, 'stall-1', ids)
+  assert.equal(waiting.state, 'generating')
+  assert.match(String(waiting.detail), /response-action-buttons/,
+    'the status names the completion condition that is missing')
+}
+
+console.log('PASS: mocked ChatGPT pipeline — five questions, provisional address, duplicate nodes, delayed finish, switch, reload recovery, Enter fallback, service limit, turn-section and unit-key layouts, stall detail')
 process.exit(0)

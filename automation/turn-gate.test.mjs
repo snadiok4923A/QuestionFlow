@@ -43,9 +43,34 @@ observe(g,100,{busy:true})
 assert.equal(observe(g,100000,{assistantAdded:false}),'generating')
 assert.equal(observe(g,600000),'failed','missing completion times out')
 
+// The composer is not a completion condition. A placeholder or draft in it must
+// not keep a visibly finished answer in Processing.
 g = gate(0)
 observe(g,100,{busy:true})
-assert.equal(observe(g,3000,{finishedControl:false}),'generating')
-assert.equal(observe(g,9000,{ready:false}),'generating')
-assert.equal(observe(g,10000,{userAdded:false}),'generating')
+assert.equal(observe(g,3000,{ready:false}),'generating','settle window still applies')
+assert.equal(observe(g,5000,{ready:false}),'completed','a non-empty composer does not block completion')
+
+// The reply looks finished but its action bar never appears: fail quickly and
+// name the missing condition instead of waiting for the ten-minute timeout.
+g = gate(0)
+observe(g,100,{busy:true})
+const stalled = g({...good,now:200,finishedControl:false})
+assert.equal(stalled.state,'generating')
+assert.equal(stalled.missing,'response-action-buttons')
+const failed = g({...good,now:122000,finishedControl:false})
+assert.equal(failed.state,'failed','an idle page with a missing condition must not wait forever')
+assert.match(failed.error,/completion-stalled/)
+assert.match(failed.error,/response-action-buttons/)
+
+// A long answer is legitimate: no stall while Stop is still visible.
+g = gate(0)
+observe(g,100,{busy:true})
+assert.equal(observe(g,200000,{busy:true}),'generating','a long answer is not a stall')
+assert.equal(observe(g,201000,{userAdded:false}),'generating')
+
+// The missing-condition detail changes while the conditions change.
+g = gate(0)
+assert.equal(g({...good,now:100,userAdded:false}).missing,'own-question-turn')
+assert.equal(g({...good,now:200,userAdded:false,assistantAdded:false}).missing,'own-question-turn,assistant-reply')
+
 console.log('PASS: conservative completion gate regression checks')

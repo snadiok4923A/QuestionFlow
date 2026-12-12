@@ -147,6 +147,18 @@ describe('blank startup workspace', () => {
     expect(app.session?.doc).toBeUndefined()
     expect(app.session?.questions).toEqual([])
   })
+
+  it('drops tracking pointers that name a deleted question on reload', async () => {
+    const saved = {
+      ...fixture(['completed', 'pending']),
+      activeQuestionId: 'gone',
+      filledQuestionId: 'gone',
+    }
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    expect(app.session?.activeQuestionId).toBe('q1')
+    expect(app.session?.filledQuestionId).toBeUndefined()
+  })
 })
 
 describe('automatic queue with a mocked extension', () => {
@@ -262,17 +274,24 @@ describe('automatic queue with a mocked extension', () => {
     expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q2'])
   })
 
-  it('stops without resending when a submitted question has no live turn', async () => {
+  it('keeps an unknown submitted turn paused without resending it and still runs pending questions', async () => {
     const saved = fixture(['failed', 'pending'])
     saved.questions[0].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
     await mountSaved([saved])
     await act(async () => { app.selectSession(saved.id) })
     await connected()
-    vi.mocked(readAutomaticTurn).mockResolvedValue({ ok: false, state: 'failed', error: 'turn-not-found-check-chat' })
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => payload.questionId === 'q1'
+      ? { ok: false, state: 'failed', error: 'turn-not-found-check-chat' }
+      : { ok: true, state: 'completed', token: payload.token, tabId: 1 })
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
     await act(async () => { app.startAutoQueue() })
-    await waitFor(() => Boolean(app.session?.questions[0].status === 'failed' && !app.session?.running))
-    expect(vi.mocked(submitAutomaticTurn)).not.toHaveBeenCalled()
+    await waitFor(() => Boolean(app.session?.questions[1].status === 'completed' && !app.session?.running))
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q2'])
+    expect(app.session?.questions[0].status).toBe('paused')
     expect(app.session?.questions[0].auto?.token).toBe('token-old')
+    expect(app.session?.questions[0].error).toContain('Outcome unknown')
   })
 
   it('releases the extension guard on an explicit reset so the queue can run again', async () => {
@@ -323,5 +342,98 @@ describe('interrupted question recovery', () => {
     expect(app.session?.questions[1].answer).toBe('Existing draft note')
     expect(app.session?.activeQuestionId).toBe('q2')
     expect(fillWithExtension).not.toHaveBeenCalled()
+  })
+})
+
+describe('deleted and interrupted questions', () => {
+  async function connected() {
+    for (let i = 0; i < 40 && app.state.extension.connection !== 'connected'; i++) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
+    }
+    expect(app.state.extension.connection).toBe('connected')
+  }
+  async function waitFor(check: () => boolean, timeoutMs = 9000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (check()) return
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    }
+    throw new Error('timed out waiting for the automatic queue')
+  }
+  function submitted(statuses: QuestionStatus[], autoFor = 'q1') {
+    const saved = fixture(statuses)
+    const target = saved.questions.find((q) => q.id === autoFor)
+    if (target) target.auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
+    return saved
+  }
+  /** Reconcile reports an unknown turn for q1; every other question settles. */
+  async function runWithUnknownFirstTurn() {
+    await connected()
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => payload.questionId === 'q1'
+      ? { ok: false, state: 'failed', error: 'turn-not-found-check-chat' }
+      : { ok: true, state: 'completed', token: payload.token, tabId: 1 })
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions[1]?.status === 'completed' && !app.session?.running))
+  }
+
+  it('deletes an interrupted question without stale tracking and releases its guard', async () => {
+    const saved = submitted(['failed', 'pending', 'completed'])
+    saved.autoPendingId = 'q1'
+    saved.filledQuestionId = 'q1'
+    saved.questions[2].answer = 'Kept note'
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await act(async () => { app.deleteQuestion('q1'); await flush() })
+    expect(app.session?.questions.map((q) => q.id)).toEqual(['q2', 'q3'])
+    expect(app.session?.activeQuestionId).toBe('q2')
+    expect(app.session?.filledQuestionId).toBeUndefined()
+    expect(app.session?.autoPendingId).toBeUndefined()
+    expect(app.session?.questions[1].answer).toBe('Kept note')
+    expect(app.session?.questions[1].status).toBe('completed')
+    expect(vi.mocked(releaseAutomaticTurn)).toHaveBeenCalledWith(
+      expect.objectContaining({ token: 'token-old', questionId: 'q1' }),
+    )
+    expect(vi.mocked(submitAutomaticTurn)).not.toHaveBeenCalled()
+    expect(vi.mocked(fillWithExtension)).not.toHaveBeenCalled()
+  })
+
+  it('resolves an unknown turn as answered without resending it', async () => {
+    const saved = submitted(['failed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await runWithUnknownFirstTurn()
+    expect(app.session?.questions[0].status).toBe('paused')
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q2'])
+    await act(async () => { app.resolveQuestion('q1', 'answered'); await flush() })
+    expect(app.session?.questions[0].status).toBe('completed')
+    expect(app.session?.questions[0].auto).toBeUndefined()
+    expect(app.session?.questions[1].status).toBe('completed')
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q2'])
+  })
+
+  it('retries an unknown question only after the user confirms it was not sent', async () => {
+    const saved = submitted(['failed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await runWithUnknownFirstTurn()
+    const confirm = vi.spyOn(window, 'confirm')
+    confirm.mockReturnValue(false)
+    await act(async () => { app.resolveQuestion('q1', 'retry'); await flush() })
+    expect(app.session?.questions[0].status).toBe('paused')
+    expect(vi.mocked(releaseAutomaticTurn)).not.toHaveBeenCalled()
+    expect(vi.mocked(fillWithExtension)).not.toHaveBeenCalled()
+    confirm.mockReturnValue(true)
+    await act(async () => { app.resolveQuestion('q1', 'retry'); await flush() })
+    expect(vi.mocked(releaseAutomaticTurn)).toHaveBeenCalledWith(
+      expect.objectContaining({ token: 'token-old', questionId: 'q1' }),
+    )
+    expect(vi.mocked(fillWithExtension).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1'])
+    expect(app.session?.questions[0].status).toBe('processing')
+    expect(app.session?.questions[0].auto).toBeUndefined()
+    expect(app.session?.questions[1].status).toBe('completed')
+    confirm.mockRestore()
   })
 })

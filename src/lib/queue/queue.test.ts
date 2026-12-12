@@ -6,12 +6,15 @@ import {
   firstActionableId,
   nextActionableId,
   nextSelectedId,
+  openTurn,
   previousSelectedId,
+  pruneSessionPointers,
   queueProgress,
   resetQueue,
+  resolveQuestion,
   selectedQuestions,
 } from './machine'
-import type { Question, QuestionStatus } from '../../types'
+import { DEFAULT_INSTRUCTIONS, type Question, type QuestionStatus, type Session } from '../../types'
 
 function makeQuestions(count: number): Question[] {
   return Array.from({ length: count }, (_, i) => ({
@@ -102,5 +105,56 @@ describe('queue machine', () => {
     expect(canStart(questions)).toBe(true)
     questions.forEach((q) => (q.status = 'completed'))
     expect(canStart(questions)).toBe(false)
+  })
+
+  it('drops session pointers that name a question which no longer exists', () => {
+    const session: Session = {
+      id: 's', name: 'S', createdAt: '', updatedAt: '',
+      instructions: DEFAULT_INSTRUCTIONS, running: false,
+      questions: makeQuestions(2),
+      activeQuestionId: 'gone', filledQuestionId: 'gone', autoPendingId: 'gone',
+    }
+    const pruned = pruneSessionPointers(session)
+    expect(pruned.activeQuestionId).toBe('q1')
+    expect(pruned.filledQuestionId).toBeUndefined()
+    expect(pruned.autoPendingId).toBeUndefined()
+    expect(pruned.questions).toEqual(session.questions)
+  })
+
+  it('keeps a pointer that still names a live question', () => {
+    const session: Session = {
+      id: 's', name: 'S', createdAt: '', updatedAt: '',
+      instructions: DEFAULT_INSTRUCTIONS, running: false,
+      questions: makeQuestions(2), activeQuestionId: 'q2',
+      filledQuestionId: 'q1', autoPendingId: 'q2',
+    }
+    expect(pruneSessionPointers(session)).toBe(session)
+  })
+
+  it('reports an open turn only before the question settles', () => {
+    const [pending] = makeQuestions(1)
+    expect(openTurn(pending)).toBe(false)
+    pending.auto = { runId: 'r', token: 't', submittedAt: '' }
+    expect(openTurn(pending)).toBe(true)
+    pending.status = 'completed'
+    expect(openTurn(pending)).toBe(false)
+  })
+
+  it('resolves an interrupted question without touching the others', () => {
+    const questions = applyStatus(makeQuestions(3), 'q3', 'completed', { answer: 'keep' })
+    questions[0].status = 'failed'
+    questions[0].error = 'turn-not-found'
+    questions[0].auto = { runId: 'r', token: 't', submittedAt: '' }
+    const answered = resolveQuestion(questions, 'q1', 'answered')
+    expect(answered[0].status).toBe('completed')
+    expect(answered[0].error).toBeUndefined()
+    expect(answered[0].auto).toBeUndefined()
+    expect(answered[2].answer).toBe('keep')
+    const retried = resolveQuestion(questions, 'q1', 'retry')
+    expect(retried[0].status).toBe('pending')
+    expect(retried[0].auto).toBeUndefined()
+    const skipped = resolveQuestion(questions, 'q1', 'skip')
+    expect(skipped[0].status).toBe('skipped')
+    expect(skipped[0].auto).toBeUndefined()
   })
 })

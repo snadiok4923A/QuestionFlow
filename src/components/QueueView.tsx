@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import {
+  AlertTriangle,
   ArrowRight,
   Layers,
   ListChecks,
@@ -22,10 +23,13 @@ export function QueueView() {
     retryQuestion,
     setActiveQuestion,
     skipQuestion,
+    resolveQuestion,
+    clearReview,
   } = useApp()
 
   const questions = session?.questions ?? []
   const selected = useMemo(() => questions.filter((q) => q.selected), [questions])
+  const reviewCount = useMemo(() => selected.filter((q) => q.needsReview).length, [selected])
 
   if (!session) return null
 
@@ -83,6 +87,17 @@ export function QueueView() {
         </div>
         <ProgressBar value={progress.percent} className="mt-2" label="Overall queue progress" />
       </div>
+
+      {reviewCount > 0 && (
+        <div className="flex items-start gap-2 rounded-xl border border-amber-400/25 bg-amber-400/[0.07] px-3.5 py-2.5">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-none text-amber-300" />
+          <p className="text-[11px] leading-relaxed text-amber-200/90">
+            <span className="font-medium text-amber-100">{reviewCount} question(s) need review.</span>{' '}
+            These are extraction warnings, not failures, and they do not stop the queue. Check the
+            wording, then clear the warning.
+          </p>
+        </div>
+      )}
 
       <div className="rounded-xl border border-brand/25 bg-brand/[0.07] px-3.5 py-3">
         <div className="flex items-start gap-2.5">
@@ -147,6 +162,17 @@ export function QueueView() {
                   <div className="mb-1 flex flex-wrap items-center gap-1.5">
                     <StatusBadge status={question.status} />
                     {question.marks !== undefined && <Badge tone="brand">{question.marks}</Badge>}
+                    {question.needsReview && (
+                      <button
+                        type="button"
+                        onClick={() => clearReview(question.id)}
+                        title={`${question.reviewReason ?? 'Review this question'} Click to clear the warning.`}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-400/35 bg-amber-400/10 px-1.5 py-0.5 text-[10px] text-amber-200 hover:border-amber-300/60"
+                      >
+                        <AlertTriangle className="h-3 w-3" />
+                        Review
+                      </button>
+                    )}
                     {!question.selected && <Badge tone="neutral">Excluded</Badge>}
                     {question.answer && (
                       <span className="font-mono text-[10px] text-emerald-300/70">
@@ -166,6 +192,20 @@ export function QueueView() {
                       {question.error}
                     </p>
                   )}
+                  {question.auto?.token && !['completed', 'skipped'].includes(question.status) && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 rounded-md border border-amber-400/25 bg-amber-400/[0.06] px-2 py-1.5">
+                      <span className="text-[10px] text-amber-200/90">Check ChatGPT, then choose:</span>
+                      <Button size="sm" variant="ghost" className="text-emerald-300" onClick={() => resolveQuestion(question.id, 'answered')}>
+                        Answered
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => resolveQuestion(question.id, 'skip')}>
+                        Skip
+                      </Button>
+                      <Button size="sm" variant="ghost" className="text-red-300" onClick={() => resolveQuestion(question.id, 'retry')}>
+                        Retry (not sent)
+                      </Button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-none flex-col items-end gap-1">
@@ -173,7 +213,7 @@ export function QueueView() {
                     <MessageSquare className="h-3.5 w-3.5" />
                     Open
                   </Button>
-                  {(question.status === 'failed' || question.status === 'paused') && (
+                  {(question.status === 'failed' || question.status === 'paused') && !question.auto?.token && (
                     <Button size="sm" variant="soft" onClick={() => retryQuestion(question.id)}>
                       <RefreshCw className="h-3 w-3" />
                       Retry

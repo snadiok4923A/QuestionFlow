@@ -1,31 +1,53 @@
 /**
  * Conservative completion gate. It uses visible controls only: the Stop control,
- * a finished assistant turn, an empty composer and a short settle window.
- * A turn that finished before the first poll is accepted after a longer settle,
- * so a fast answer is not reported as "generation start not confirmed".
+ * our own user turn, the reply that follows it and the response action buttons.
+ * The conditions must hold for a short settle window. A turn that finished before
+ * the first poll is accepted after a longer settle, so a fast answer is not
+ * reported as "generation start not confirmed".
+ *
+ * When the page looks finished (no Stop control) but one condition never becomes
+ * true, the gate fails with a stall error that names the missing condition. That
+ * replaces an endless Processing state. A stall never trips while Stop is visible,
+ * because long answers are legitimate.
  */
-function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 45000, totalTimeoutMs = 600000, lateSettleMs = 5000) {
-  let sawBusy = false, idleSince = null, terminal = null;
+function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 45000, totalTimeoutMs = 600000, lateSettleMs = 5000, stallMs = 120000) {
+  let sawBusy = false, idleSince = null, terminal = null, stallSince = null, stallKey = "";
+  const missingOf = (s) => [
+    s.busy ? "generating" : "",
+    !s.userAdded ? "own-question-turn" : "",
+    !s.assistantAdded ? "assistant-reply" : "",
+    !s.finishedControl ? "response-action-buttons" : ""
+  ].filter(Boolean).join(",") || "settle-window";
   return function observe(s) {
     if (terminal) return terminal;
-    const fail = (error) => terminal = {state:"failed",error};
+    const fail = (error) => terminal = {state:"failed",error, missing:missingOf(s)};
     if (s.error) return fail(s.error);
-    if (s.now - startAt >= totalTimeoutMs) return fail("completion-timeout");
-    const settled = !s.busy && s.userAdded && s.assistantAdded && s.finishedControl && s.ready;
+    const missing = missingOf(s);
+    if (s.now - startAt >= totalTimeoutMs) return fail("completion-timeout: still missing " + missing);
+    const settled = !s.busy && s.userAdded && s.assistantAdded && s.finishedControl;
     if (s.busy) { sawBusy = true; idleSince = null; }
-    if (!sawBusy) {
-      if (settled) {
-        if (idleSince === null) idleSince = s.now;
-        if (s.now - idleSince >= lateSettleMs) return terminal = {state:"completed"};
-      } else idleSince = null;
-      if (s.now - startAt >= startTimeoutMs) return fail("generation-start-not-confirmed");
-      return {state:"waiting"};
-    }
     if (settled) {
       if (idleSince === null) idleSince = s.now;
-      if (s.now - idleSince >= settleMs) return terminal = {state:"completed"};
-    } else idleSince = null;
-    return {state:"generating"};
+      const window = sawBusy ? settleMs : lateSettleMs;
+      if (s.now - idleSince >= window) return terminal = {state:"completed"};
+    } else {
+      idleSince = null;
+    }
+    // The page is idle but a completion condition is still false: report which
+    // one, instead of showing Processing until the long total timeout.
+    if (!s.busy && !settled) {
+      if (stallKey !== missing) { stallKey = missing; stallSince = s.now; }
+      if (stallSince !== null && s.now - stallSince >= stallMs) {
+        return fail("completion-stalled: no change for " + Math.round(stallMs / 1000) + "s, still missing " + missing);
+      }
+    } else {
+      stallSince = null; stallKey = "";
+    }
+    if (!sawBusy) {
+      if (s.now - startAt >= startTimeoutMs) return fail("generation-start-not-confirmed: still missing " + missing);
+      return {state:"waiting", missing};
+    }
+    return {state:"generating", missing};
   };
 }
 ;
@@ -95,9 +117,10 @@ function createConversationTracker(pathname) {
 function sameConversation(anchor) {
   if (!anchor) return true
   const current = conversationRoute(location.pathname)
-  const users = Array.from(document.querySelectorAll('[data-message-author-role="user"]')).filter(isOnScreen)
-  const previousUser = anchor.userId
-    ? document.querySelector('[data-message-author-role="user"][data-message-id="' + anchor.userId.replace(/"/g, '\\"') + '"]')
+  const users = roleElements("user").filter(isOnScreen)
+  const wanted = anchor.userId ? anchor.userId.replace(/"/g, '\\"') : ""
+  const previousUser = wanted
+    ? document.querySelector('[data-message-id="' + wanted + '"], [data-turn-id="' + wanted + '"]')
     : null
   if (previousUser) {
     if (current) anchor.conversation = current
@@ -105,7 +128,7 @@ function sameConversation(anchor) {
     return true
   }
   const want = [anchor.signature, anchor.prompt].filter(Boolean)
-  if (want.length && users.some(el => want.includes(signatureOf(el)))) {
+  if (want.length && users.some(el => want.some(text => plainText(el).includes(text)))) {
     if (current) anchor.conversation = current
     return true
   }
@@ -116,28 +139,65 @@ function sameConversation(anchor) {
 
 /** Last part of a turn's own text; used only to recognise our submitted question. */
 function signatureOf(el) {
-  const text = String((el && (el.innerText || el.textContent)) || "")
-    .replace(/\u00a0/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-  return text.slice(-160)
+  return plainText(el).slice(-160)
 }
 
 /**
- * The assistant reply that follows our own user turn, or the newest reply.
- * Duplicate or hidden turn nodes are ignored instead of treated as an error.
+ * Elements that carry a message role. ChatGPT has used three layouts: message
+ * nodes with data-message-author-role, turn sections with data-turn, and the
+ * 2026-11 app shell where the role is the suffix of a content-search unit key.
+ * The first layout that exists on this page wins.
  */
-function assistantAfter(userEl, assistants) {
+function roleElements(role) {
+  const selectors = [
+    '[data-message-author-role="' + role + '"]',
+    '[data-testid^="conversation-turn-"][data-turn="' + role + '"]',
+    '[data-content-search-unit-key$=":' + role + '"], [data-chatgpt-search-unit-key$=":' + role + '"]'
+  ]
+  for (const selector of selectors) {
+    const found = Array.from(document.querySelectorAll(selector))
+    if (found.length) return found
+  }
+  return []
+}
+
+/** The durable id of a message node, for every layout ChatGPT has used. */
+function messageIdOf(el) {
+  if (!el || !el.getAttribute) return ""
+  return el.getAttribute("data-message-id") || el.getAttribute("data-turn-id") ||
+    el.getAttribute("data-turn-key") || el.getAttribute("data-content-search-unit-key") ||
+    el.getAttribute("data-chatgpt-search-unit-key") || ""
+}
+
+/** The turn wrapper that also holds the response action buttons. */
+function turnContainerOf(el) {
+  if (!el) return null
+  return el.closest('article, [data-testid^="conversation-turn-"], [data-turn-key]') ||
+    el.closest("[data-turn]") || el.parentElement || el
+}
+
+/** Plain visible text of a node, used only to recognise our own question. */
+function plainText(el) {
+  return String((el && (el.innerText || el.textContent)) || "")
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+/**
+ * The assistant reply that follows our own user turn. Duplicate, hidden or
+ * virtualised turn nodes are ignored instead of treated as an error.
+ */
+function assistantAfter(userEl, assistants, sawUserTurn = false) {
   if (!assistants || !assistants.length) return null
   if (userEl) {
-    const order = Array.from(document.querySelectorAll('[data-message-author-role="user"],[data-message-author-role="assistant"]')).filter(isOnScreen)
-    const at = order.indexOf(userEl)
-    if (at >= 0) {
-      const after = order.slice(at + 1).find(el => el.getAttribute("data-message-author-role") === "assistant")
-      if (after) return after
-    }
+    const after = assistants.find(el => (userEl.compareDocumentPosition(el) & 4) !== 0)
+    if (after) return after
+    // A virtualised list can place the reply node before the user node.
+    if (sawUserTurn && assistants.length === 1) return assistants[0]
+    return null
   }
-  return assistants[assistants.length - 1]
+  return sawUserTurn ? assistants[0] : null
 }
 
 /** A visible service restriction, so the queue stops instead of waiting. */
@@ -422,7 +482,7 @@ function serviceRestriction() {
   }
 
 
-  const STOP_SELECTOR = 'button[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop streaming"]'
+  const STOP_SELECTOR = 'button[data-testid="stop-button"], button[data-testid="composer-stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop streaming"], form button[aria-label="Stop answering"]'
   // Match only explicit Send controls, not a generic composer button (which can be voice/stop).
   const SEND_SELECTOR = 'button[data-testid="send-button"], button[data-testid="composer-send-button"], button[aria-label="Send prompt" i], button[aria-label="Send message" i], button[aria-label="Send" i], button[title="Send prompt" i], button[title="Send message" i], button[title="Send" i], button#composer-submit-button[type="submit"]'
   function isSendControl(button) {
@@ -447,16 +507,38 @@ function serviceRestriction() {
       }).filter(Boolean).join(" ")
     ).filter(Boolean).join(" | ").slice(0, 650) || "no-visible-button-metadata"
   }
-  const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"]'
-  // Completion controls sometimes live one level above the assistant message node.
-  function turnScope(assistant) {
+  // The response action bar renders only after a reply is finished. Current
+  // ChatGPT builds use .turn-action-controls; older builds use these testids.
+  const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"], [data-testid="turn-action-controls"] button, .turn-action-controls button, button[data-testid*="turn-action"]'
+  /**
+   * A visible response action control that belongs to this reply. The action bar
+   * can sit inside the turn wrapper, in a sibling footer or outside the wrapper
+   * that holds the message node, so all three positions are checked.
+   */
+  function responseActionFor(assistant, scope) {
     if (!assistant) return null
-    return assistant.closest('article, [data-testid^="conversation-turn-"]') ||
-      assistant.closest('[data-testid^="conversation-turn"]') ||
-      assistant.parentElement || assistant
+    const belongs = el => onScreen(el) && !el.closest("pre, code") &&
+      (assistant.compareDocumentPosition(el) & 4) !== 0
+    const near = scope ? Array.from(scope.querySelectorAll(FINISHED_SELECTOR)).filter(belongs) : []
+    if (near.length) return near[0]
+    let node = assistant
+    for (let depth = 0; depth < 2 && node; depth++) {
+      const parent = node.parentElement
+      if (!parent) break
+      const found = Array.from(parent.querySelectorAll(FINISHED_SELECTOR)).filter(belongs)
+      if (found.length) return found[0]
+      node = parent
+    }
+    // Last resort: any visible action button that follows this reply on the page.
+    return shown(FINISHED_SELECTOR).find(el => belongs(el) &&
+      el.getBoundingClientRect().top >= assistant.getBoundingClientRect().top) || null
   }
-  function messageId(el) {
-    return (el && el.getAttribute && el.getAttribute("data-message-id")) || ""
+  /** Which message layout this page uses, for diagnostics. */
+  function layoutName() {
+    if (document.querySelector('[data-message-author-role]')) return "message-role"
+    if (document.querySelector('[data-testid^="conversation-turn-"][data-turn]')) return "turn-section"
+    if (document.querySelector('[data-content-search-unit-key], [data-chatgpt-search-unit-key]')) return "turn-unit-key"
+    return "unknown"
   }
   const autoTurns = new Map()
   const turnIndex = new Map()
@@ -488,21 +570,23 @@ function serviceRestriction() {
   const shown = (selector, root = document) => Array.from(root.querySelectorAll(selector)).filter(onScreen)
   const busy = () => shown(STOP_SELECTOR).length > 0
   const roleTurns = (role) => {
-    const entries = Array.from(document.querySelectorAll('[data-message-author-role="' + role + '"]'))
-    return new Map(entries.map(el => [el.getAttribute("data-message-id") || el, el]))
+    const entries = roleElements(role)
+    return new Map(entries.map(el => [messageIdOf(el) || el, el]))
   }
   const newTurns = (role, baseline) => Array.from(roleTurns(role)).filter(([id]) => !baseline.has(id)).map(([, el]) => el)
   function snapshotAuto(turn) {
-    return {ok: true, state: turn.state, error: turn.error, token: turn.token, submitted: Boolean(turn.clicked)}
+    return {ok: true, state: turn.state, error: turn.error, token: turn.token, submitted: Boolean(turn.clicked), detail: turn.detail || ""}
   }
 
   function finishAuto(turn, status) {
     const previous = turn.state
     turn.state = status.state
     turn.error = status.error
+    if (status.missing) turn.detail = status.missing
     if (previous !== turn.state || (status.state === "failed" && previous !== "failed")) {
       log("turn", String(turn.token).slice(0, 8), previous, "->", turn.state, turn.error || "")
     }
+    if (status.state === "completed") turn.detail = ""
     if (status.state === "completed" || status.state === "failed") {
       clearInterval(turn.timer)
       turn.observer?.disconnect()
@@ -542,19 +626,20 @@ function serviceRestriction() {
   /** Our own user turn: by id, then by text, then as the only fresh turn. */
   function findOurUserTurn(turn, users) {
     let user = null
-    if (turn.userId) user = users.find(el => messageId(el) === turn.userId) || null
-    if (!user && turn.signature) user = users.find(el => signatureOf(el) === turn.signature) || null
-    // ChatGPT can give the sent message a new data-message-id after the server
-    // acknowledgement, so text is the durable identity.
-    if (!user && turn.prompt) user = users.find(el => signatureOf(el) === turn.prompt) || null
+    if (turn.userId) user = users.find(el => messageIdOf(el) === turn.userId) || null
+    if (!user && turn.signature) {
+      user = users.find(el => plainText(el).includes(turn.signature) || signatureOf(el) === turn.signature) || null
+    }
+    // New layouts wrap the message with labels and buttons, so the prompt is
+    // matched as contained text instead of an exact node signature.
+    if (!user && turn.prompt) user = users.find(el => plainText(el).includes(turn.prompt)) || null
     // Before our own turn is seen, the only fresh turn is the prompt we just
     // sent, even when a stale address still names the previous conversation.
     // After that, an unknown single turn belongs to someone else.
     if (!user && users.length === 1 && !turn.userSeen) user = users[0]
     // A virtualised list can unmount and remount the turn with a new node.
     if (!user && turn.userSeen && turn.prompt) {
-      const all = shown('[data-message-author-role="user"]')
-      user = all.find(el => signatureOf(el) === turn.prompt) || null
+      user = roleElements("user").filter(onScreen).find(el => plainText(el).includes(turn.prompt)) || null
     }
     return user
   }
@@ -576,9 +661,9 @@ function serviceRestriction() {
         conversationRoute(location.pathname) !== turn.tracker.conversation
       const streaming = busy()
       if (user) {
-        if (!turn.userId) turn.userId = messageId(user)
+        if (!turn.userId) turn.userId = messageIdOf(user)
         if (!turn.signature) turn.signature = signatureOf(user)
-        if (!turn.userSeen) log("submission acknowledged in the page", String(turn.token).slice(0, 8))
+        if (!turn.userSeen) log("submission acknowledged in the page", String(turn.token).slice(0, 8), "layout:", layoutName())
         turn.userSeen = true
         turn.lostSince = null
       } else if (turn.userSeen && turn.lostSince === null) {
@@ -593,26 +678,36 @@ function serviceRestriction() {
         }
         return
       }
-      const assistant = assistantAfter(user, assistants)
+      const assistant = assistantAfter(user, assistants, turn.userSeen)
       // Remember the reply once our own turn has been identified. A reply that
       // arrives before that is not proof of our own answer.
       if ((user || turn.userSeen) && assistant) turn.assistantSeen = true
-      const scope = turnScope(assistant)
+      const scope = turnContainerOf(assistant)
       const composer = findComposer()
       const restricted = serviceRestriction()
       const error = restricted ? "service-restriction: " + restricted : undefined
       const before = turn.state
-      finishAuto(turn, turn.observe({
+      const status = turn.observe({
         now, busy: streaming,
         // A pair of turns is one unit: a virtualised user turn that scrolled out
         // of the DOM must not block a reply that is visibly finished.
         userAdded: Boolean(user) || (turn.userSeen && Boolean(turn.assistantSeen)),
         assistantAdded: Boolean(turn.assistantSeen),
-        finishedControl: Boolean(scope && shown(FINISHED_SELECTOR, scope).length),
-        ready: Boolean(composer && !normalize(readComposer(composer))), error
-      }))
+        finishedControl: Boolean(responseActionFor(assistant, scope)),
+        // The composer is reported for diagnostics only. A placeholder or a
+        // draft must never stop a finished answer from completing.
+        ready: Boolean(composer), error
+      })
+      finishAuto(turn, status)
+      if (turn.state !== "completed" && turn.state !== "failed" &&
+          turn.waitingOn !== (status.missing || "")) {
+        turn.waitingOn = status.missing || ""
+        log("completion waiting on", turn.waitingOn || "settle-window", "| layout:", layoutName(),
+          "| own-turn:", Boolean(user) || turn.userSeen, "| reply:", Boolean(assistant),
+          "| actions:", Boolean(responseActionFor(assistant, scope)), "| stop:", streaming)
+      }
       if (turn.state !== before) {
-        log("generation status", turn.state, turn.error || "")
+        log("generation status", turn.state, turn.error || "", turn.detail || "")
         if (turn.state === "completed" || turn.state === "failed") void rememberTurn(turn)
       }
     } catch {
@@ -625,27 +720,25 @@ function serviceRestriction() {
     if (!stored.clicked) {
       return {ok:false, state:"failed", error:"turn-not-submitted-check-chat", token: stored.token, submitted:false}
     }
-    const user = shown('[data-message-author-role="user"]').find(el => signatureOf(el) === stored.prompt)
+    const user = roleElements("user").filter(onScreen).find(el => plainText(el).includes(stored.prompt))
     if (!user) {
-      return {ok:false, state:"failed", error:"turn-not-found-check-chat", token: stored.token, submitted:true}
+      return {ok:true, state:"failed", error:"turn-not-found-check-chat", token: stored.token, submitted:true, detail:"own-question-turn"}
     }
-    const assistants = shown('[data-message-author-role="assistant"]')
-    const assistant = assistantAfter(user, assistants)
-    const scope = turnScope(assistant)
-    const composer = findComposer()
-    const finished = Boolean(scope && shown(FINISHED_SELECTOR, scope).length)
-    const ready = Boolean(composer && !normalize(readComposer(composer)))
+    const assistants = roleElements("assistant").filter(onScreen)
+    const assistant = assistantAfter(user, assistants, true)
+    const scope = turnContainerOf(assistant)
+    const finished = Boolean(responseActionFor(assistant, scope))
     const restricted = serviceRestriction()
     let state = "generating"
-    let error
+    let error, detail = finished ? "" : "response-action-buttons"
     if (restricted) { state = "failed"; error = "service-restriction: " + restricted }
-    else if (assistant && finished && ready && !busy()) state = "completed"
+    else if (assistant && finished && !busy()) state = "completed"
     else if (assistant && !busy() && !finished && Date.now() - (stored.clickedAt || 0) > 120000) {
-      state = "failed"; error = "completion-not-confirmed-check-chat"
+      state = "failed"; error = "completion-stalled: still missing response-action-buttons"
     }
-    log("recovered turn", String(stored.token).slice(0, 8), state, error || "")
+    log("recovered turn", String(stored.token).slice(0, 8), state, error || "", "| layout:", layoutName(), "| detail:", detail)
     if (state === "failed") void forgetTurn(stored.token)
-    return {ok:true, state, error, token: stored.token, submitted:true, recovered:true}
+    return {ok:true, state, error, token: stored.token, submitted:true, recovered:true, detail}
   }
 
   async function autoSubmit(payload) {
@@ -686,7 +779,7 @@ function serviceRestriction() {
     activeAuto = turn
     autoTurns.set(token, turn)
     turnIndex.set(key, turn)
-    log("submitted", key, normalizeRoute(location.pathname))
+    log("submitted", key, normalizeRoute(location.pathname), "| layout:", layoutName())
     try {
       if (!await insertText(composer, text) || normalize(readComposer(composer)) !== normalize(text)) {
         finishAuto(turn,{state:"failed",error:"prompt-insertion-not-confirmed"})
@@ -778,7 +871,10 @@ function serviceRestriction() {
         url: location.href,
         turns: Array.from(autoTurns.values())
           .slice(-5)
-          .map(t => String(t.token).slice(0, 8) + ":" + t.state + (t.error ? "(" + t.error + ")" : "")),
+          .map(t => String(t.token).slice(0, 8) + ":" + t.state + (t.error ? "(" + t.error + ")" : "") +
+            (t.detail ? "[" + t.detail + "]" : "")),
+        layout: layoutName(),
+        stopControl: busy(),
         diagnostics: logRing.slice(-20)
       })
       return

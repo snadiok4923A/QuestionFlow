@@ -189,6 +189,8 @@ export interface AutoTurnResult {
   ok: boolean
   state?: 'waiting' | 'generating' | 'completed' | 'failed'
   error?: string
+  /** Which completion condition the extension is still waiting for. */
+  detail?: string
   token?: string
   tabId?: number
   extensionVersion?: string
