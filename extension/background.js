@@ -62,11 +62,32 @@ async function ensureChatScript(tab) {
 async function ensureSiteScript(tab) {
   if (!tab || typeof tab.id !== "number") return false
   try {
+    const pong = await api.tabs.sendMessage(tab.id, { type: "QF_SITE_PING_V2" })
+    if (pong?.ok && pong.protocol === 2) return true
+  } catch {}
+  try {
     await api.scripting.executeScript({ target: { tabId: tab.id }, files: [SITE_SCRIPT] })
-    return true
+    const pong = await api.tabs.sendMessage(tab.id, { type: "QF_SITE_PING_V2" })
+    return Boolean(pong?.ok && pong.protocol === 2)
   } catch {
     return false
   }
+}
+
+function isQuestionFlowTab(tab) {
+  try {
+    const url = new URL(tab.url || "")
+    return url.protocol === "http:" &&
+      ["localhost", "127.0.0.1"].includes(url.hostname) &&
+      ["/QuestionFlow", "/QuestionFlow/"].includes(url.pathname)
+  } catch { return false }
+}
+
+async function repairOpenSiteTabs() {
+  try {
+    const tabs = await api.tabs.query({ url: SITE_PATTERNS })
+    await Promise.all(tabs.filter(isQuestionFlowTab).map(ensureSiteScript))
+  } catch {}
 }
 
 async function bringToFront(tab) {
@@ -191,12 +212,13 @@ async function popupStatus() {
 
 async function openSite() {
   const site = await findTab(SITE_PATTERNS)
-  if (site) {
+  if (site && isQuestionFlowTab(site)) {
+    const ready = await ensureSiteScript(site)
     await bringToFront(site)
-    return { ok: true, focused: true }
+    return { ok: true, focused: true, ready }
   }
   try {
-    await api.tabs.create({ url: "http://127.0.0.1:5173/" })
+    await api.tabs.create({ url: "http://127.0.0.1:5173/QuestionFlow/" })
     return { ok: true, created: true }
   } catch {
     return { ok: false, error: "could-not-open" }
@@ -252,8 +274,10 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 api.runtime.onInstalled.addListener(() => {
   paintBadge(null)
+  void repairOpenSiteTabs()
 })
 
 api.runtime.onStartup.addListener(() => {
   paintBadge(null)
+  void repairOpenSiteTabs()
 })

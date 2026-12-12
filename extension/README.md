@@ -48,7 +48,9 @@ Review ChatGPT before retrying any failed or interrupted turn. The feature is lo
 and experimental; live-site behavior is not yet verified. Do not bypass service
 limits or restrictions. The old manual mode remains available.
 
-Regression: `node automation/turn-gate.test.mjs` from the repository root.
+Regression: `node automation/turn-gate.test.mjs` and `node automation/auto-queue.test.mjs`
+from the repository root. The second file loads this content script in a mocked browser;
+it never contacts ChatGPT.
 
 ## Install — Chrome / Edge / Brave (Load unpacked)
 

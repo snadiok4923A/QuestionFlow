@@ -4,10 +4,10 @@
  * `extension/content/site-bridge.js` runs as a content script on this origin.
  * Communication is plain `window.postMessage` in both directions:
  *
- *   page → extension   { source: 'questionflow:request', id, action, payload }
- *   extension → page   { source: 'questionflow:response', id, data }
+ *   page → extension   { source: 'questionflow:v2:request', id, action, payload }
+ *   extension → page   { source: 'questionflow:v2:response', id, data }
  *   extension → page   { source: 'questionflow:ready', version }
- *   page → extension   { source: 'questionflow:state', state }
+ *   page → extension   { source: 'questionflow:v2:state', state }
  *
  * No server, no injected scripts and no ChatGPT page data passes through here:
  * the extension only receives the prompt text to place in the composer.
@@ -49,10 +49,10 @@ export interface SiteState {
   questionId: string | null
 }
 
-const REQUEST = 'questionflow:request'
-const RESPONSE = 'questionflow:response'
+const REQUEST = 'questionflow:v2:request'
+const RESPONSE = 'questionflow:v2:response'
 const READY = 'questionflow:ready'
-const STATE = 'questionflow:state'
+const STATE = 'questionflow:v2:state'
 
 const STATUS_TIMEOUT_MS = 2500
 const FILL_TIMEOUT_MS = 8000
@@ -66,9 +66,10 @@ function bindListener() {
   if (listening || typeof window === 'undefined') return
   listening = true
   window.addEventListener('message', (event) => {
-    if (event.source !== window) return
-    const data = event.data as { source?: string; id?: string; data?: unknown } | null
-    if (!data || typeof data.source !== 'string') return
+    if (event.source !== window || event.origin !== window.location.origin) return
+    const data = event.data as { source?: string; id?: string; data?: unknown; protocol?: number; bridgeId?: string } | null
+    if (!data || typeof data.source !== 'string' || data.protocol !== 2) return
+    if (!data.bridgeId || data.bridgeId !== document.documentElement.dataset.questionflowBridgeId) return
 
     if (data.source === READY) {
       installed = true
@@ -80,7 +81,7 @@ function bindListener() {
     pending.delete(data.id)
     settle(data.data ?? null)
   })
-  if (document.documentElement.dataset.questionflowExtension === 'ready') installed = true
+  if ((document.documentElement.dataset.questionflowExtension === 'ready' && document.documentElement.dataset.questionflowProtocol === '2')) installed = true
 }
 
 bindListener()
@@ -98,7 +99,10 @@ function request<T>(action: string, payload?: unknown, timeoutMs = STATUS_TIMEOU
       resolve(value as T)
     })
     try {
-      window.postMessage({ source: REQUEST, id, action, payload }, window.location.origin)
+      window.postMessage(
+        { source: REQUEST, protocol: 2, bridgeId: document.documentElement.dataset.questionflowBridgeId || '', id, action, payload },
+        window.location.origin,
+      )
     } catch {
       pending.delete(id)
       window.clearTimeout(timer)
@@ -110,13 +114,11 @@ function request<T>(action: string, payload?: unknown, timeoutMs = STATUS_TIMEOU
 /** True when the content script has announced itself on this page. */
 export function extensionInstalled(): boolean {
   if (typeof document === 'undefined') return false
-  return installed || document.documentElement.dataset.questionflowExtension === 'ready'
+  return installed && document.documentElement.dataset.questionflowProtocol === '2' || (document.documentElement.dataset.questionflowExtension === 'ready' && document.documentElement.dataset.questionflowProtocol === '2')
 }
 
 export async function fetchExtensionStatus(): Promise<ExtensionInfo> {
-  if (!extensionInstalled()) {
-    return { connection: 'missing', chatGptOpen: false, chatGptReady: false }
-  }
+  // Probe even before READY arrives; a repaired content script can answer.
   const result = await request<{
     ok?: boolean
     version?: string
@@ -125,9 +127,11 @@ export async function fetchExtensionStatus(): Promise<ExtensionInfo> {
     chatGptTitle?: string
     detail?: string
   }>('status')
-  if (!result) {
+  if (!result?.ok) {
+    installed = false
     return { connection: 'missing', chatGptOpen: false, chatGptReady: false }
   }
+  installed = true
   return {
     connection: 'connected',
     version: result.version,
@@ -155,7 +159,10 @@ export async function focusChatGpt(): Promise<boolean> {
 export function postSiteState(state: SiteState): void {
   if (!extensionInstalled()) return
   try {
-    window.postMessage({ source: STATE, state }, window.location.origin)
+    window.postMessage(
+      { source: STATE, protocol: 2, bridgeId: document.documentElement.dataset.questionflowBridgeId || '', state },
+      window.location.origin,
+    )
   } catch {
     // The page is navigating away; the next state push will catch up.
   }

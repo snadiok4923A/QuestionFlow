@@ -15,6 +15,75 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
   };
 }
 ;
+/** Returns a stable path for the current page. Query strings and hashes are ignored. */
+function normalizeRoute(pathname) {
+  const path = String(pathname || "/").replace(/\/+$/, "")
+  return path || "/"
+}
+
+/** The durable address of a conversation, or "" on a new-chat screen. */
+function conversationRoute(pathname) {
+  const path = normalizeRoute(pathname)
+  if (/^\/c\/[^/]+$/.test(path)) return path
+  if (/^\/g\/[^/]+\/c\/[^/]+$/.test(path)) return path
+  return ""
+}
+
+/**
+ * Decides whether a URL change is the new chat receiving its address or a real
+ * conversation switch. A switch replaces the turn that we submitted, so a URL
+ * change is accepted only while our submitted turn is still visible, and only once.
+ * "pending" means the address changed before the turn rendered: wait briefly.
+ */
+function createConversationTracker(pathname) {
+  let currentPath = normalizeRoute(pathname)
+  let joinedConversation = conversationRoute(pathname)
+  let adopted = false
+  let pendingSince = null
+  return {
+    get path() { return currentPath },
+    get conversation() { return joinedConversation },
+    observe(nextPathname, turnVisible, at, graceMs) {
+      const path = normalizeRoute(nextPathname)
+      if (path === currentPath) {
+        if (!joinedConversation) joinedConversation = conversationRoute(path)
+        pendingSince = null
+        return "same"
+      }
+      const next = conversationRoute(path)
+      if (!adopted && turnVisible && next) {
+        adopted = true
+        currentPath = path
+        joinedConversation = next
+        pendingSince = null
+        return "initialized"
+      }
+      const wait = typeof graceMs === "number" ? graceMs : 2500
+      if (!turnVisible) {
+        if (pendingSince === null) pendingSince = at
+        if (at - pendingSince < wait) return "pending"
+      }
+      return "changed"
+    }
+  }
+}
+
+/** True when the previous question's conversation is still on screen. */
+function sameConversation(anchor) {
+  if (!anchor) return true
+  const current = conversationRoute(location.pathname)
+  const previousUser = anchor.userId
+    ? document.querySelector('[data-message-author-role="user"][data-message-id="' + anchor.userId.replace(/"/g, '\\"') + '"]')
+    : null
+  if (previousUser) {
+    if (current) anchor.conversation = current
+    anchor.path = normalizeRoute(location.pathname)
+    return true
+  }
+  if (anchor.conversation && current) return anchor.conversation === current
+  return !anchor.conversation && !current
+}
+
 /** QuestionFlow composer insertion and optional user-started sequential submission.
  * The automatic mode observes visible generation controls and turn identities only.
  * It never reads assistant text, uses private endpoints, or bypasses limits.
@@ -186,8 +255,41 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
 
 
   const STOP_SELECTOR = 'button[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop streaming"]'
-  const SEND_SELECTOR = 'button[data-testid="send-button"], button#composer-submit-button[aria-label="Send prompt"], button[aria-label="Send prompt"]'
+  // Match only explicit Send controls, not a generic composer button (which can be voice/stop).
+  const SEND_SELECTOR = 'button[data-testid="send-button"], button[data-testid="composer-send-button"], button[aria-label="Send prompt" i], button[aria-label="Send message" i], button[aria-label="Send" i], button[title="Send prompt" i], button[title="Send message" i], button[title="Send" i], button#composer-submit-button[type="submit"]'
+  function isSendControl(button) {
+    const label = [button.getAttribute("aria-label"), button.getAttribute("title"), button.getAttribute("data-testid")].filter(Boolean).join(" ")
+    if (/stop|voice|microphone|dictat|record|cancel/i.test(label)) return false
+    if (button.id === "composer-submit-button" && button.type === "submit") {
+      // The shared composer id is not sufficient: require a Send identifier
+      // or an unlabeled submit button explicitly associated with the composer.
+      return /send/i.test(label) || !label.trim()
+    }
+    return true
+  }
+
+  function describeComposerControls(composer) {
+    const form = composer.closest("form")
+    const root = form || composer.closest('[data-testid="composer"]')
+    if (!root) return "composer-container-not-found"
+    return Array.from(root.querySelectorAll("button")).filter(onScreen).slice(-12).map(el =>
+      ["id", "data-testid", "aria-label", "title", "type"].map(attr => {
+        const value = el.getAttribute(attr)
+        return value ? attr + "=" + value.slice(0, 70) : ""
+      }).filter(Boolean).join(" ")
+    ).filter(Boolean).join(" | ").slice(0, 650) || "no-visible-button-metadata"
+  }
   const FINISHED_SELECTOR = 'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"], button[data-testid="bad-response-turn-action-button"]'
+  // Completion controls sometimes live one level above the assistant message node.
+  function turnScope(assistant) {
+    if (!assistant) return null
+    return assistant.closest('article, [data-testid^="conversation-turn-"]') ||
+      assistant.closest('[data-testid^="conversation-turn"]') ||
+      assistant.parentElement || assistant
+  }
+  function messageId(el) {
+    return (el && el.getAttribute && el.getAttribute("data-message-id")) || ""
+  }
   const autoTurns = new Map()
   const sentQuestions = new Set()
   const runRoutes = new Map()
@@ -206,7 +308,6 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
     return new Map(entries.map(el => [el.getAttribute("data-message-id") || el, el]))
   }
   const newTurns = (role, baseline) => Array.from(roleTurns(role)).filter(([id]) => !baseline.has(id)).map(([, el]) => el)
-  const currentRoute = () => location.origin + location.pathname
   function snapshotAuto(turn) {
     return {ok: true, state: turn.state, error: turn.error, token: turn.token}
   }
@@ -218,7 +319,13 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
       clearInterval(turn.timer)
       turn.observer?.disconnect()
       if (turn.onClick) document.removeEventListener("click", turn.onClick, true)
-      if (status.state === "completed") runRoutes.set(turn.runId, turn.route)
+      if (status.state === "completed") {
+        runRoutes.set(turn.runId, {
+          path: normalizeRoute(location.pathname),
+          conversation: turn.tracker.conversation || conversationRoute(location.pathname),
+          userId: turn.userId || ""
+        })
+      }
       if (activeAuto === turn) activeAuto = null
     }
   }
@@ -226,20 +333,28 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
   function observeAuto(turn) {
     if (turn.state === "completed" || turn.state === "failed") return
     try {
-      const route = currentRoute()
-      if (route !== turn.route) {
-        // Creating a new chat can replace the root URL once. Never follow other navigation.
-        if (turn.route === location.origin + "/" && /^\/c\/[^/]+\/?$/.test(location.pathname)) {
-          turn.route = route
-        } else {
-          finishAuto(turn, {state:"failed",error:"conversation-changed"})
-          return
-        }
-      }
       const users = newTurns("user", turn.users)
+      const user = users[0]
+      const id = messageId(user)
+      // If our submitted turn disappears or is replaced, the user switched chats.
+      if (turn.userSeen && (!user || (turn.userId && id !== turn.userId))) {
+        finishAuto(turn, {state:"failed",error:"conversation-changed"})
+        return
+      }
+      if (user) {
+        turn.userSeen = true
+        if (!turn.userId) turn.userId = id
+      }
+      const navigation = turn.tracker.observe(location.pathname, users.length > 0, Date.now())
+      if (navigation === "changed") {
+        finishAuto(turn, {state:"failed",error:"conversation-changed"})
+        return
+      }
+      // The address changed before the turn rendered: wait for one more check.
+      if (navigation === "pending") return
       const assistants = newTurns("assistant", turn.assistants)
       const assistant = assistants[0]
-      const scope = assistant?.closest('article, [data-testid^="conversation-turn-"]')
+      const scope = turnScope(assistant)
       const composer = findComposer()
       const alert = shown('[role="alert"]').some(el => !turn.alerts.has(el))
       const error = users.length > 1 ? "unexpected-extra-user-turn" :
@@ -263,14 +378,18 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
     }
     if (autoTurns.has(token)) return snapshotAuto(autoTurns.get(token))
     if (activeAuto || busy()) return {ok:false,error:"another-answer-is-in-progress"}
-    if (runRoutes.has(payload.runId) && runRoutes.get(payload.runId) !== currentRoute()) return {ok:false,error:"conversation-changed"}
+    // The previous answer's turn proves that this is still the same conversation,
+    // even when ChatGPT gave the new chat its address after that answer settled.
+    if (!sameConversation(runRoutes.get(payload.runId))) return {ok:false,error:"conversation-changed"}
     if (sentQuestions.has(key)) return {ok:false,error:"question-already-submitted-check-chat"}
     if (sentQuestions.size >= 2000) return {ok:false,error:"session-safety-limit-check-chat"}
     const composer = findComposer()
     if (!composer || normalize(readComposer(composer))) return {ok:false,error:"composer-not-empty-or-unavailable"}
     const text = payload.prompt
     if (typeof text !== "string" || !text.trim()) return {ok:false,error:"empty-prompt"}
-    const turn = {token,runId:payload.runId,state:"waiting",route:currentRoute(),users:roleTurns("user"),
+    const turn = {token,runId:payload.runId,state:"waiting",
+      routePath:normalizeRoute(location.pathname),tracker:createConversationTracker(location.pathname),
+      userId:"",userSeen:false,users:roleTurns("user"),
       assistants:roleTurns("assistant"),alerts:new Set(shown('[role="alert"]'))}
     activeAuto = turn
     autoTurns.set(token, turn)
@@ -279,10 +398,34 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
         finishAuto(turn,{state:"failed",error:"prompt-insertion-not-confirmed"})
         return snapshotAuto(turn)
       }
-      const button = shown(SEND_SELECTOR).find(el => !el.disabled && el.getAttribute("aria-disabled") !== "true")
-      if (!button || busy() || currentRoute() !== turn.route ||
-          newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
-        finishAuto(turn,{state:"failed",error:"send-not-ready-check-composer"})
+      // A composer update may land before React enables the Send control.
+      // Wait briefly for readiness, never click a disabled or ambiguous control.
+      const readyDeadline = Date.now() + 2500
+      let button = null
+      let reason = "send-control-not-found"
+      while (true) {
+        if (normalizeRoute(location.pathname) !== turn.routePath) { reason = "conversation-changed"; break }
+        if (busy()) { reason = "another-answer-is-in-progress"; break }
+        if (newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
+          reason = "conversation-turn-changed"; break
+        }
+        if (shown('[role="alert"]').some(el => !turn.alerts.has(el))) {
+          reason = "page-alert-check-chatgpt"; break
+        }
+        const liveComposer = findComposer()
+        if (!liveComposer || normalize(readComposer(liveComposer)) !== normalize(text)) {
+          reason = "composer-changed-check-chat"; break
+        }
+        const controls = shown(SEND_SELECTOR).filter(isSendControl)
+        const enabled = controls.filter(el => !el.disabled && el.getAttribute("aria-disabled") !== "true")
+        if (enabled.length > 1) { reason = "ambiguous-send-control"; break }
+        if (enabled.length === 1) { button = enabled[0]; break }
+        reason = controls.length ? "send-control-disabled" : "send-control-not-found"
+        if (Date.now() >= readyDeadline) break
+        await sleep(100)
+      }
+      if (!button) {
+        finishAuto(turn,{state:"failed",error:reason === "send-control-not-found" ? reason + " [" + describeComposerControls(composer) + "]" : reason})
         return snapshotAuto(turn)
       }
       // At most one click for this question in this tab, even if delivery is uncertain.

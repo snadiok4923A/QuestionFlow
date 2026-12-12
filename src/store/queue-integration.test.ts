@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppProvider, useApp, type AppContextValue } from './AppStore'
 import { DEFAULT_INSTRUCTIONS, type Session, type QuestionStatus } from '../types'
-import { fillWithExtension } from '../lib/extension/bridge'
+import { fillWithExtension, submitAutomaticTurn, readAutomaticTurn } from '../lib/extension/bridge'
 import { loadSessions } from '../lib/db'
 
 vi.mock('../lib/document/parse', () => ({ parseFile: vi.fn(), textToPages: vi.fn() }))
@@ -18,6 +18,8 @@ vi.mock('../lib/extension/bridge', () => ({
     connection: 'connected', chatGptOpen: true, chatGptReady: true,
   })),
   postSiteState: vi.fn(),
+  submitAutomaticTurn: vi.fn(),
+  readAutomaticTurn: vi.fn(),
 }))
 
 let app: AppContextValue
@@ -35,13 +37,18 @@ function fixture(statuses: QuestionStatus[]): Session {
     })),
   }
 }
-async function mount(statuses: QuestionStatus[]) {
-  vi.mocked(loadSessions).mockResolvedValue([fixture(statuses)])
+async function mountSaved(sessions: Session[]) {
+  vi.mocked(loadSessions).mockResolvedValue(sessions)
   await act(async () => {
     root.render(createElement(AppProvider, { children: createElement(Probe) }))
     await flush()
   })
   expect(app.state.ready).toBe(true)
+}
+
+async function mount(statuses: QuestionStatus[]) {
+  await mountSaved([fixture(statuses)])
+  await act(async () => { app.selectSession('session-test') })
 }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
@@ -100,5 +107,130 @@ describe('user-confirmed composer queue', () => {
     await act(async () => { app.startQueue(); await flush() })
     expect(vi.mocked(fillWithExtension).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1', 'q4'])
     expect(app.session?.running).toBe(false)
+  })
+})
+
+describe('blank startup workspace', () => {
+  it('opens a blank workspace while preserving the saved PDF and questions in history', async () => {
+    const saved = {
+      ...fixture(['completed', 'pending']),
+      doc: { name: 'old-paper.pdf', kind: 'pdf' as const, size: 100, addedAt: '' },
+    }
+    await mountSaved([saved])
+    expect(app.state.view).toBe('upload')
+    expect(app.session?.id).not.toBe(saved.id)
+    expect(app.session?.doc).toBeUndefined()
+    expect(app.session?.questions).toEqual([])
+    expect(app.queue).toEqual([])
+    expect(app.activeQuestion).toBeNull()
+    expect(app.state.sessions.find(s => s.id === saved.id)?.doc?.name).toBe('old-paper.pdf')
+    await act(async () => { app.selectSession(saved.id) })
+    expect(app.session?.doc?.name).toBe('old-paper.pdf')
+    expect(app.session?.questions.map(q => q.status)).toEqual(['completed', 'pending'])
+  })
+
+  it('reuses an untouched blank default session instead of creating duplicates', async () => {
+    const blank: Session = {
+      ...fixture([]), id: 'empty-startup', name: 'New session', activeQuestionId: undefined,
+    }
+    await mountSaved([fixture(['pending']), blank])
+    expect(app.session?.id).toBe(blank.id)
+    expect(app.state.sessions).toHaveLength(2)
+    expect(app.queue).toEqual([])
+  })
+
+  it('starts with one empty session on a fresh install', async () => {
+    await mountSaved([])
+    expect(app.state.sessions).toHaveLength(1)
+    expect(app.session?.doc).toBeUndefined()
+    expect(app.session?.questions).toEqual([])
+  })
+})
+
+describe('automatic queue with a mocked extension', () => {
+  async function connected() {
+    for (let i = 0; i < 40 && app.state.extension.connection !== 'connected'; i++) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
+    }
+    expect(app.state.extension.connection).toBe('connected')
+  }
+  async function waitFor(check: () => boolean, timeoutMs = 9000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (check()) return
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    }
+    throw new Error('timed out waiting for the automatic queue')
+  }
+  function acceptAndComplete() {
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'completed', token: payload.token, tabId: 1,
+    }))
+  }
+
+  it('advances only after each completion and never resends a question', async () => {
+    await mount(['pending', 'pending'])
+    await connected()
+    acceptAndComplete()
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1', 'q2'])
+    expect(app.session?.running).toBe(false)
+    expect(app.session?.autoMode).toBe(false)
+  })
+
+  it('stops on an uncertain completion without trying the next question', async () => {
+    await mount(['pending', 'pending'])
+    await connected()
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: false, state: 'failed', error: 'conversation-changed', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions[0].status === 'failed' && !app.session?.running))
+    expect(app.session?.questions.map((q) => q.status)).toEqual(['failed', 'pending'])
+    expect(vi.mocked(submitAutomaticTurn)).toHaveBeenCalledTimes(1)
+  })
+
+  it('pauses after the current answer and resumes on Auto Start', async () => {
+    await mount(['pending', 'pending'])
+    await connected()
+    let reads = 0
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: ++reads === 1 ? 'generating' : 'completed', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => vi.mocked(submitAutomaticTurn).mock.calls.length === 1)
+    await act(async () => { app.pauseQueue() })
+    await waitFor(() => Boolean(app.session?.questions[0].status === 'completed' && !app.session?.running))
+    expect(vi.mocked(submitAutomaticTurn)).toHaveBeenCalledTimes(1)
+    expect(app.session?.questions[1].status).toBe('pending')
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions[1].status === 'completed'))
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1', 'q2'])
+  })
+})
+
+describe('interrupted question recovery', () => {
+  it('resets only selected interrupted items, preserving notes and terminal items without sending', async () => {
+    const saved = fixture(['completed', 'failed', 'paused', 'skipped', 'failed', 'pending'])
+    saved.questions[0].answer = 'Existing completed note'
+    saved.questions[1].answer = 'Existing draft note'
+    saved.questions[4].selected = false
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id); app.resetInterruptedQuestions() })
+    expect(app.session?.questions.map(q => q.status)).toEqual(['completed', 'pending', 'pending', 'skipped', 'failed', 'pending'])
+    expect(app.session?.questions[0].answer).toBe('Existing completed note')
+    expect(app.session?.questions[1].answer).toBe('Existing draft note')
+    expect(app.session?.activeQuestionId).toBe('q2')
+    expect(fillWithExtension).not.toHaveBeenCalled()
   })
 })

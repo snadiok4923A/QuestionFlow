@@ -28,8 +28,10 @@ export function BottomBar() {
     nextQuestion,
     previousQuestion,
     restartQueue,
+    resetInterruptedQuestions,
   } = useApp()
   const [confirmRestart, setConfirmRestart] = useState(false)
+  const [confirmInterrupted, setConfirmInterrupted] = useState(false)
 
   if (!session) return null
 
@@ -38,6 +40,7 @@ export function BottomBar() {
   const activeIndex = activeQuestion ? queue.findIndex((q) => q.id === activeQuestion.id) : -1
   const hasQuestions = session.questions.length > 0
   const remaining = progress.pending + progress.paused + progress.failed
+  const hasInterrupted = queue.some(q => ['failed', 'paused', 'processing'].includes(q.status))
   const canResume = progress.paused > 0 || progress.failed > 0
   const startLabel = running ? 'Pause' : canResume ? 'Resume' : progress.completed > 0 && remaining === 0 ? 'Restart' : 'Start'
 
@@ -86,6 +89,12 @@ export function BottomBar() {
               <Play className="h-3.5 w-3.5" />
               {automatic ? 'Auto Resume' : 'Auto Start'}
             </Button>
+
+            {!running && !automatic && hasInterrupted && (
+              <Button variant="secondary" size="sm" onClick={() => setConfirmInterrupted(true)}>
+                <RotateCcw className="h-3.5 w-3.5" /> Reset interrupted
+              </Button>
+            )}
 
             <Button
               variant="secondary"
@@ -197,6 +206,24 @@ export function BottomBar() {
           </div>
         </div>
       </footer>
+
+      <Modal
+        open={confirmInterrupted}
+        onClose={() => setConfirmInterrupted(false)}
+        title="Reset interrupted questions?"
+        description="First check ChatGPT. If a question already received an answer, mark it answered or deselect it instead of resetting it. Clear any unsent draft. Only reset questions you want to retry."
+        footer={
+          <>
+            <Button size="sm" onClick={() => setConfirmInterrupted(false)}>Cancel</Button>
+            <Button size="sm" variant="primary" onClick={() => {
+              setConfirmInterrupted(false)
+              resetInterruptedQuestions()
+            }}>Reset to Pending</Button>
+          </>
+        }
+      >
+        <p className="text-xs text-ink-2">Completed and skipped questions, notes and your PDF stay unchanged. Nothing will be sent until you start the queue.</p>
+      </Modal>
 
       <Modal
         open={confirmRestart}
