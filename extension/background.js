@@ -62,12 +62,12 @@ async function ensureChatScript(tab) {
 async function ensureSiteScript(tab) {
   if (!tab || typeof tab.id !== "number") return false
   try {
-    const pong = await api.tabs.sendMessage(tab.id, { type: "QF_SITE_PING" })
+    const pong = await api.tabs.sendMessage(tab.id, { type: "QF_SITE_PING_V2" })
     if (pong?.ok && pong.protocol === 2) return true
   } catch {}
   try {
     await api.scripting.executeScript({ target: { tabId: tab.id }, files: [SITE_SCRIPT] })
-    const pong = await api.tabs.sendMessage(tab.id, { type: "QF_SITE_PING" })
+    const pong = await api.tabs.sendMessage(tab.id, { type: "QF_SITE_PING_V2" })
     return Boolean(pong?.ok && pong.protocol === 2)
   } catch {
     return false
