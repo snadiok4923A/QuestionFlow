@@ -1,17 +1,19 @@
 /**
- * One trusted Auto Start click authorizes one run id for a short window. The run
- * id covers every submit and status call until the user starts a new run.
+ * One trusted Auto Start click authorizes one run id. The run id covers every
+ * submit and status call until the user starts a new run. The approval has no
+ * time limit: reconcile can take a long time after a reload, and a slow check
+ * must not turn the same approved run into a second approval request.
  */
-function createAutoGrant(windowMs = 5000) {
-  let grantedAt = 0
+function createAutoGrant() {
+  let approved = false
   let runId = null
   return {
-    click(at = Date.now()) { grantedAt = at },
-    allow(id, at = Date.now()) {
+    click() { approved = true; runId = null },
+    allow(id) {
       if (runId && runId === id) return true
-      if (!grantedAt || at - grantedAt > windowMs) return false
+      if (!approved) return false
+      approved = false
       runId = id
-      grantedAt = 0
       return true
     },
     get run() { return runId },
@@ -127,6 +129,14 @@ function createAutoGrant(windowMs = 5000) {
         // so either automatic action may claim the single click grant.
         if (!grant.allow(runId)) return {ok:false,error:"auto-start-requires-user-click"}
         return await api.runtime.sendMessage({type:data.action === "auto-submit" ? "QF_AUTO_SUBMIT" : "QF_AUTO_STATUS",payload:data.payload})
+      }
+      if (data.action === "auto-new-chat") {
+        const runId = data.payload?.runId
+        if (typeof runId !== "string" || !runId) return {ok:false,error:"invalid-run"}
+        // Opening a new chat belongs to the same approved run, so the single
+        // Auto Start click covers it.
+        if (!grant.allow(runId)) return {ok:false,error:"auto-start-requires-user-click"}
+        return await api.runtime.sendMessage({ type: "QF_NEW_CHAT", payload: data.payload })
       }
       if (data.action === "auto-release") {
         return await api.runtime.sendMessage({ type: "QF_AUTO_RELEASE", payload: data.payload })

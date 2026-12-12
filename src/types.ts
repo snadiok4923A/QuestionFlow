@@ -128,6 +128,11 @@ export interface Session {
 export interface AppSettings {
   ocrLang: string
   theme: 'dark' | 'light'
+  /**
+   * When on, an explicit ChatGPT conversation-length notice lets one approved
+   * run continue in a new conversation. Usage and rate limits always pause.
+   */
+  autoRollover: boolean
 }
 
 export interface Toast {
@@ -151,6 +156,7 @@ export const DEFAULT_INSTRUCTIONS: InstructionConfig = {
 export const DEFAULT_SETTINGS: AppSettings = {
   ocrLang: 'eng',
   theme: 'dark',
+  autoRollover: false,
 }
 
 export function emptyQuestion(text: string, partial: Partial<Question> = {}): Question {

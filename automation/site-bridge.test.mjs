@@ -103,21 +103,29 @@ const idle = { runId: 'R1', token: 't1', sessionId: 's1', questionId: 'q1', prom
 
 // 3. The grant accepts a reconcile status call as well as the first submit,
 //    which is what makes "Auto Start after a reload" recover a sent question.
+//    Approval has no time limit: a slow reconcile must not ask again.
 {
   const world = makeWorld()
   const grant = world.grant()
-  assert.equal(grant.allow('R1', 1000), false, 'no click, no grant')
-  grant.click(2000)
-  assert.equal(grant.allow('R1', 6000), true, 'a fresh click grants the run')
-  assert.equal(grant.allow('R2', 6000), false, 'the grant is for one run only')
-  assert.equal(grant.allow('R1', 90000), true, 'the granted run stays valid')
-  const late = world.grant()
-  late.click(1000)
-  assert.equal(late.allow('R9', 7000), false, 'an expired click does not grant')
+  assert.equal(grant.allow('R1'), false, 'no click, no grant')
+  grant.click()
+  assert.equal(grant.allow('R1'), true, 'a fresh click grants the run')
+  assert.equal(grant.allow('R2'), false, 'the grant is for one run only')
+  assert.equal(grant.allow('R1'), true, 'the granted run stays valid')
+  const delayed = world.grant()
+  delayed.click()
+  // Reconcile can take minutes on a slow page; the approval must still hold.
+  assert.equal(delayed.allow('R9'), true, 'a delayed reconcile uses the same approval')
+  assert.equal(delayed.allow('R9'), true, 'later submits and polls keep the approval')
   const reconcile = world.grant()
-  reconcile.click(1000)
-  assert.equal(reconcile.allow('R7', 3000), true, 'status may claim the click first')
+  reconcile.click()
+  assert.equal(reconcile.allow('R7'), true, 'status may claim the click first')
   assert.equal(reconcile.run, 'R7')
+  const replaced = world.grant()
+  replaced.click()
+  assert.equal(replaced.allow('RA'), true)
+  replaced.click()
+  assert.equal(replaced.allow('RB'), true, 'a new explicit start approves the next run')
 }
 
 // 4. An invalidated extension context answers immediately and announces the loss.
@@ -143,5 +151,22 @@ const idle = { runId: 'R1', token: 't1', sessionId: 's1', questionId: 'q1', prom
   assert.equal(result.version, '1.1.4')
 }
 
-console.log('PASS: site bridge protocol — status, Auto Start grant, reload reconcile, lost context, unknown action')
+// 6. New Chat belongs to the same approved run, so the click covers it. It is
+//    still refused before any Auto Start click.
+{
+  const world = makeWorld()
+  const payload = { runId: 'R1', sessionId: 's1', questionId: 'q1' }
+  const denied = await world.ask('auto-new-chat', payload)
+  assert.equal(denied.ok, false)
+  assert.equal(denied.error, 'auto-start-requires-user-click')
+  assert.equal(world.sent.filter((m) => m.type === 'QF_NEW_CHAT').length, 0, 'no new chat without approval')
+
+  const grant = world.grant()
+  grant.click()
+  assert.equal(grant.allow('R1'), true, 'the run claims the click for its first submit')
+  assert.equal(grant.allow('R1'), true, 'New Chat in the same run keeps the same approval')
+  assert.equal(grant.allow('R2'), false, 'another run still needs its own click')
+}
+
+console.log('PASS: site bridge protocol — status, Auto Start grant, reload reconcile, new chat approval, lost context, unknown action')
 process.exit(0)

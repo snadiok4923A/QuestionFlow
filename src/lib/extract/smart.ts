@@ -23,8 +23,8 @@ export function extractQuestionsSmart(pages: PageText[]): ExtractedQuestion[] {
 }
 
 /**
- * Drop only obvious cover credits before numbered questions on later pages.
- * Do not drop entire first pages, unnumbered questions, or generic bullet items.
+ * Keep cover credits but flag them for review instead of dropping them.
+ * Do not touch later pages, numbered questions, unnumbered questions or bullets.
  */
 function removeLeadingCoverCredits(questions: ExtractedQuestion[], pages: PageText[]): ExtractedQuestion[] {
   const firstPage = pages[0]?.page
@@ -32,12 +32,18 @@ function removeLeadingCoverCredits(questions: ExtractedQuestion[], pages: PageTe
   const laterNumbered = questions.some((q) =>
     q.page !== undefined && q.page > firstPage && /^\d+$|^[০-৯]+$/.test(q.number ?? ''))
   if (!laterNumbered) return questions
-  return questions.filter((q) => {
-    if (q.page !== firstPage || (q.number && q.number !== '•')) return true
+  return questions.map((q) => {
+    if (q.page !== firstPage || (q.number && q.number !== '•')) return q
     const probe = parseMarker(q.text)?.rest ?? q.text
-    if (startsWithQuestionWord(probe) || /[?？]/.test(probe)) return true
+    if (startsWithQuestionWord(probe) || /[?？]/.test(probe)) return q
     const credit = /\b(?:study zone|study centre|study center|prepared by|compiled by|published by|presented by)\b/i
     const audience = /^for\s+[A-Z]{2,}(?:\s|[,/&-])/i
-    return !(audience.test(probe) && credit.test(probe))
+    if (!(audience.test(probe) && credit.test(probe))) return q
+    return {
+      ...q,
+      needsReview: true,
+      reviewReason: 'Cover credit — review before sending or remove it.',
+      confidence: Math.min(q.confidence, 0.2),
+    }
   })
 }

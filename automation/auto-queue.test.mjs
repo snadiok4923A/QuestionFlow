@@ -279,5 +279,344 @@ function finishTurn(world, assistantId) {
   assert.equal(retried.ok, true, 'a question that was never sent may be retried')
 }
 
-console.log('PASS: mocked ChatGPT fixtures — initialization, late address, switch, completion, duplicate, progression, interruption, re-key, virtualisation, three questions, re-attach, release')
+// 14. A draft that belongs to the user is never overwritten or sent.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  const composer = world.composer()
+  composer.textContent = 'My own question draft'
+  const result = await submit(world, {
+    runId: 'run-draft', token: 'dr1', sessionId: 's12', questionId: 'q1', prompt: 'Question one',
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.error, 'composer-has-user-draft')
+  assert.equal(composer.textContent, 'My own question draft', 'the user draft is untouched')
+  assert.equal(world.window.document.querySelector('[data-message-author-role="user"]'), null, 'nothing was sent')
+}
+
+// 15. A leftover QuestionFlow insertion from an interrupted run is replaced.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  const filled = await world.call({
+    type: 'QF_FILL',
+    payload: { questionId: 'old', questionText: 'Old', prompt: 'Old question', index: 1, total: 2 },
+  })
+  assert.equal(filled.ok, true)
+  assert.equal(world.composer().textContent, 'Old question')
+  const accepted = await submit(world, {
+    runId: 'run-stale', token: 'st1', sessionId: 's13', questionId: 'q1', prompt: 'Question one',
+  })
+  assert.equal(accepted.ok, true, 'a QuestionFlow leftover must not block the run')
+  assert.equal(world.composer().textContent, 'Question one')
+}
+
+// 16. Manual fill keeps a user draft too.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  const composer = world.composer()
+  composer.textContent = 'Draft typed by the user'
+  const result = await world.call({
+    type: 'QF_FILL',
+    payload: { questionId: 'q1', questionText: 'Question', prompt: 'Question one', index: 1, total: 1, force: true },
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.error, 'composer-has-user-draft')
+  assert.equal(composer.textContent, 'Draft typed by the user')
+}
+
+// 17. A composer that is not rendered yet is unavailable, not a user draft.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  world.composer().remove()
+  const result = await submit(world, {
+    runId: 'run-nocomposer', token: 'nc1', sessionId: 's14', questionId: 'q1', prompt: 'Question one',
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.error, 'composer-not-found')
+}
+
+// Helpers for the conversation rollover fixtures.
+function notice(world, text, role = 'alert') {
+  const box = world.window.document.createElement('div')
+  box.setAttribute('role', role)
+  box.textContent = text
+  world.window.document.body.appendChild(box)
+  return box
+}
+
+function newChatControl(world, onOpen) {
+  const link = world.window.document.createElement('a')
+  link.setAttribute('data-testid', 'create-new-chat-button')
+  link.setAttribute('aria-label', 'New chat')
+  link.setAttribute('href', '/')
+  link.textContent = 'New chat'
+  link.addEventListener('click', (event) => { event.preventDefault(); onOpen() })
+  world.window.document.body.appendChild(link)
+  return link
+}
+
+// 18. An explicit conversation-length notice stops before insertion and reports
+//     the limit, so the website can decide to open a new chat.
+{
+  const world = makeWorld('https://chatgpt.com/c/full-1')
+  notice(world, 'This conversation reached its maximum length. Start a new chat to continue.')
+  newChatControl(world, () => undefined)
+  const result = await submit(world, { runId: 'run-limit', token: 'cl1', sessionId: 's15', questionId: 'q1', prompt: 'Question one' })
+  assert.equal(result.ok, false)
+  assert.equal(result.error, 'conversation-context-limit', 'the conversation limit is named exactly')
+  assert.equal(result.newChat, true, 'the extension reports that New Chat is available')
+  assert.equal(world.composer().textContent, '', 'nothing is left in the composer')
+  assert.equal(world.window.document.querySelector('[data-message-author-role="user"]'), null, 'nothing was sent')
+}
+
+// 19. New Chat clears the tracking of the previous conversation, so the same
+//     unfinished question can be sent once in the fresh chat.
+{
+  const world = makeWorld('https://chatgpt.com/c/full-2')
+  await submit(world, { runId: 'run-roll', token: 'rl1', sessionId: 's16', questionId: 'q1', prompt: 'Question one' })
+  await sendTurn(world, { userId: 'rlu1' })
+  await sleep(200)
+  finishTurn(world, 'rla1')
+  await waitState(world, 'rl1', 'completed')
+  const stale = notice(world, 'This conversation reached its maximum length. Start a new chat to continue.')
+  newChatControl(world, () => {
+    stale.remove()
+    world.window.document.getElementById('turns').replaceChildren()
+    world.go('https://chatgpt.com/')
+  })
+  const limited = await submit(world, { runId: 'run-roll', token: 'rl2', sessionId: 's16', questionId: 'q2', prompt: 'Question two' })
+  assert.equal(limited.error, 'conversation-context-limit')
+  const opened = await world.call({ type: 'QF_NEW_CHAT', payload: { runId: 'run-roll', sessionId: 's16', questionId: 'q2' } })
+  assert.equal(opened.ok, true, 'the extension opens New Chat')
+  assert.equal(opened.ready, true, 'the new conversation is ready before the queue continues')
+  const again = await submit(world, { runId: 'run-roll', token: 'rl2b', sessionId: 's16', questionId: 'q2', prompt: 'Question two' })
+  assert.equal(again.ok, true, 'the same question is accepted in the new chat')
+  await sendTurn(world, { userId: 'rlu2', url: 'https://chatgpt.com/c/new-roll' })
+  await sleep(200)
+  finishTurn(world, 'rla2')
+  const done = await waitState(world, 'rl2b', 'completed')
+  assert.equal(done.error, undefined)
+}
+
+// 20. A new chat that the user opens by hand is adopted, not rejected.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  await submit(world, { runId: 'run-manual', token: 'm1', sessionId: 's17', questionId: 'q1', prompt: 'Question one' })
+  await sendTurn(world, { userId: 'mu1', url: 'https://chatgpt.com/c/manual-1' })
+  await sleep(200)
+  finishTurn(world, 'ma1')
+  await waitState(world, 'm1', 'completed')
+  // The user opens a new chat: the previous turns are gone and the address is new.
+  world.window.document.getElementById('turns').replaceChildren()
+  world.go('https://chatgpt.com/')
+  const next = await submit(world, { runId: 'run-manual', token: 'm2', sessionId: 's17', questionId: 'q2', prompt: 'Question two' })
+  assert.equal(next.ok, true, 'a new chat opened by the user must not look like a switch')
+}
+
+// 21. A usage limit is not a conversation limit: the queue stops and no New Chat
+//     is offered.
+{
+  const world = makeWorld('https://chatgpt.com/c/limited-1')
+  notice(world, "You've reached your usage limit. Try again at 6 PM.", 'dialog')
+  newChatControl(world, () => undefined)
+  const result = await submit(world, { runId: 'run-usage', token: 'ul1', sessionId: 's18', questionId: 'q1', prompt: 'Question one' })
+  assert.equal(result.state, 'failed')
+  assert.match(String(result.error), /^service-restriction/, 'a usage limit is reported as a service restriction')
+  assert.notEqual(result.error, 'conversation-context-limit', 'a usage limit is never context exhaustion')
+  assert.equal(result.newChat, undefined, 'no New Chat is offered for a usage limit')
+}
+
+
+// 22. A response preference screen is not an answer state. With no neutral exit
+//     the turn stops and names the condition; no response is chosen or rated.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  await submit(world, { runId: 'run-pref', token: 'pf1', sessionId: 's19', questionId: 'q1', prompt: 'Question one' })
+  await sendTurn(world, { userId: 'pfu1', url: 'https://chatgpt.com/c/pref-1' })
+  await sleep(300)
+  const dialog = world.window.document.createElement('div')
+  dialog.setAttribute('role', 'dialog')
+  dialog.textContent = 'Which response do you prefer?'
+  let rated = 0
+  for (const label of ['Response 1', 'Response 2']) {
+    const card = world.window.document.createElement('button')
+    card.setAttribute('aria-label', label)
+    card.textContent = label
+    card.addEventListener('click', () => { rated++ })
+    dialog.appendChild(card)
+  }
+  const thumb = world.window.document.createElement('button')
+  thumb.setAttribute('aria-label', 'Good response')
+  thumb.textContent = 'Good response'
+  thumb.addEventListener('click', () => { rated++ })
+  dialog.appendChild(thumb)
+  world.window.document.body.appendChild(dialog)
+  const failed = await waitState(world, 'pf1', 'failed', 12000)
+  assert.equal(failed.error, 'preference-choice-required', 'the preference screen is reported separately')
+  assert.equal(rated, 0, 'no response is selected and no rating is sent')
+}
+
+// 23. A normal Skip control resolves the preference screen, and the turn still
+//     completes on its own.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  await submit(world, { runId: 'run-pref-skip', token: 'ps1', sessionId: 's20', questionId: 'q1', prompt: 'Question one' })
+  await sendTurn(world, { userId: 'psu1', url: 'https://chatgpt.com/c/pref-2' })
+  await sleep(300)
+  const dialog = world.window.document.createElement('div')
+  dialog.setAttribute('role', 'dialog')
+  dialog.textContent = 'Which response do you prefer?'
+  const skip = world.window.document.createElement('button')
+  skip.textContent = 'Skip'
+  skip.addEventListener('click', () => dialog.remove())
+  dialog.appendChild(skip)
+  world.window.document.body.appendChild(dialog)
+  await sleep(700)
+  assert.equal(world.window.document.querySelector('[role="dialog"]'), null, 'the neutral Skip control is used')
+  finishTurn(world, 'psa1')
+  const done = await waitState(world, 'ps1', 'completed')
+  assert.equal(done.error, undefined, 'a dismissed preference screen lets the answer complete')
+}
+
+
+// 24. A new chat page can be visible before its composer is mounted. The bounded
+//     readiness wait must use the composer when it appears, not fail at once.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  const composer = world.composer()
+  const send = world.window.document.querySelector('[data-testid="send-button"]')
+  composer.remove()
+  world.window.setTimeout(() => world.window.document.body.insertBefore(composer, send), 1200)
+  const result = await submit(world, {
+    runId: 'run-slow-composer', token: 'sc1', sessionId: 's21', questionId: 'q1', prompt: 'Question one',
+  })
+  assert.equal(result.ok, true, 'a composer that appears during the wait is used')
+  assert.equal(world.composer().textContent, 'Question one')
+  await sendTurn(world, { userId: 'scu1', url: 'https://chatgpt.com/c/slow-1' })
+  await sleep(300)
+  finishTurn(world, 'sca1')
+  const done = await waitState(world, 'sc1', 'completed')
+  assert.equal(done.error, undefined)
+}
+
+// 25. New Chat is ready only after the page shell and one stable composer are
+//     back. A composer that mounts a second later is still found.
+{
+  const world = makeWorld('https://chatgpt.com/c/full-3')
+  const composer = world.composer()
+  newChatControl(world, () => {
+    composer.remove()
+    world.window.document.getElementById('turns').replaceChildren()
+    world.go('https://chatgpt.com/')
+    world.window.setTimeout(() => world.window.document.body.appendChild(composer), 1000)
+  })
+  const started = Date.now()
+  const opened = await world.call({ type: 'QF_NEW_CHAT', payload: { runId: 'run-ready', sessionId: 's22', questionId: 'q1' } })
+  assert.equal(opened.ok, true, 'New Chat waits for the real page')
+  assert.equal(opened.ready, true)
+  assert.ok(Date.now() - started >= 1000, 'it does not report ready before the composer exists')
+  assert.ok(world.composer().isConnected, 'the composer is attached')
+  const accepted = await submit(world, { runId: 'run-ready', token: 'rd1', sessionId: 's22', questionId: 'q1', prompt: 'Question one' })
+  assert.equal(accepted.ok, true, 'the same run can submit once the new chat is ready')
+}
+
+// 26. The New chat button inside the conversation-full banner is never used,
+//     because that button can carry a summary of the old conversation. The
+//     normal sidebar New Chat is used instead and opens a clean chat.
+{
+  const world = makeWorld('https://chatgpt.com/c/full-banner')
+  let bannerClicks = 0
+  let sidebarClicks = 0
+  const banner = notice(world, 'This conversation reached its maximum length. Start a new chat to continue.')
+  const bannerButton = world.window.document.createElement('button')
+  bannerButton.setAttribute('aria-label', 'New chat')
+  bannerButton.textContent = 'New chat'
+  bannerButton.addEventListener('click', () => {
+    bannerClicks++
+    // A banner New chat can start with a summary of the previous conversation.
+    turn(world, 'user', 'summary-1')
+  })
+  banner.appendChild(bannerButton)
+  const nav = world.window.document.createElement('nav')
+  nav.setAttribute('data-testid', 'sidebar')
+  const sidebar = world.window.document.createElement('a')
+  sidebar.setAttribute('data-testid', 'create-new-chat-button')
+  sidebar.setAttribute('aria-label', 'New chat')
+  sidebar.setAttribute('href', '/')
+  sidebar.textContent = 'New chat'
+  sidebar.addEventListener('click', (event) => {
+    event.preventDefault()
+    sidebarClicks++
+    banner.remove()
+    world.window.document.getElementById('turns').replaceChildren()
+    world.go('https://chatgpt.com/')
+  })
+  nav.appendChild(sidebar)
+  world.window.document.body.appendChild(nav)
+  const limited = await submit(world, { runId: 'run-banner', token: 'bn1', sessionId: 's23', questionId: 'q1', prompt: 'Question one' })
+  assert.equal(limited.error, 'conversation-context-limit')
+  assert.equal(limited.newChat, true, 'a normal New Chat control is available')
+  const opened = await world.call({ type: 'QF_NEW_CHAT', payload: { runId: 'run-banner', sessionId: 's23', questionId: 'q1' } })
+  assert.equal(opened.ok, true, 'the sidebar New Chat opens a fresh conversation')
+  assert.equal(bannerClicks, 0, 'the banner New chat button is never clicked')
+  assert.equal(sidebarClicks, 1, 'the sidebar New Chat is used')
+  assert.equal(world.window.document.querySelector('[data-message-author-role="user"]'), null, 'the new chat has no summary turn')
+  const accepted = await submit(world, { runId: 'run-banner', token: 'bn2', sessionId: 's23', questionId: 'q1', prompt: 'Question one' })
+  assert.equal(accepted.ok, true, 'the queue continues in the clean chat')
+}
+
+// 27. Two consecutive conversation rollovers in one run: each one opens a
+//     clean chat and the queue keeps its progress.
+{
+  const world = makeWorld('https://chatgpt.com/c/full-a')
+  let opened = 0
+  function sidebarNewChat() {
+    const nav = world.window.document.createElement('nav')
+    const link = world.window.document.createElement('a')
+    link.setAttribute('data-testid', 'create-new-chat-button')
+    link.setAttribute('aria-label', 'New chat')
+    link.setAttribute('href', '/')
+    link.textContent = 'New chat'
+    link.addEventListener('click', (event) => {
+      event.preventDefault()
+      opened++
+      world.window.document.querySelectorAll('[role="alert"]').forEach(node => node.remove())
+      world.window.document.getElementById('turns').replaceChildren()
+      world.go('https://chatgpt.com/')
+    })
+    nav.appendChild(link)
+    world.window.document.body.appendChild(nav)
+  }
+  sidebarNewChat()
+  const first = await submit(world, { runId: 'run-two', token: 'tw1', sessionId: 's24', questionId: 'q1', prompt: 'Question one' })
+  assert.equal(first.ok, true)
+  await sendTurn(world, { userId: 'twu1', url: 'https://chatgpt.com/c/full-a' })
+  await sleep(200)
+  finishTurn(world, 'twa1')
+  await waitState(world, 'tw1', 'completed')
+
+  notice(world, 'This conversation reached its maximum length. Start a new chat to continue.')
+  const limited1 = await submit(world, { runId: 'run-two', token: 'tw2', sessionId: 's24', questionId: 'q2', prompt: 'Question two' })
+  assert.equal(limited1.error, 'conversation-context-limit')
+  const roll1 = await world.call({ type: 'QF_NEW_CHAT', payload: { runId: 'run-two', sessionId: 's24', questionId: 'q2' } })
+  assert.equal(roll1.ok, true, 'the first rollover opens a clean chat')
+  const second = await submit(world, { runId: 'run-two', token: 'tw2b', sessionId: 's24', questionId: 'q2', prompt: 'Question two' })
+  assert.equal(second.ok, true, 'the queue continues after the first rollover')
+  await sendTurn(world, { userId: 'twu2', url: 'https://chatgpt.com/c/new-a' })
+  await sleep(200)
+  finishTurn(world, 'twa2')
+  await waitState(world, 'tw2b', 'completed')
+
+  notice(world, 'This conversation reached its maximum length. Start a new chat to continue.')
+  const limited2 = await submit(world, { runId: 'run-two', token: 'tw3', sessionId: 's24', questionId: 'q3', prompt: 'Question three' })
+  assert.equal(limited2.error, 'conversation-context-limit')
+  const roll2 = await world.call({ type: 'QF_NEW_CHAT', payload: { runId: 'run-two', sessionId: 's24', questionId: 'q3' } })
+  assert.equal(roll2.ok, true, 'a second rollover in the same run is supported')
+  const third = await submit(world, { runId: 'run-two', token: 'tw3b', sessionId: 's24', questionId: 'q3', prompt: 'Question three' })
+  assert.equal(third.ok, true, 'the queue continues after the second rollover')
+  assert.equal(opened, 2, 'exactly two fresh conversations were opened')
+  const repeat = await submit(world, { runId: 'run-two', token: 'tw4', sessionId: 's24', questionId: 'q1', prompt: 'Question one' })
+  assert.equal(repeat.ok, false, 'a completed question is not sent again after a rollover')
+}
+
+console.log('PASS: mocked ChatGPT fixtures — initialization, late address, switch, completion, duplicate, progression, interruption, re-key, virtualisation, three questions, re-attach, release, composer draft and availability, conversation rollover, new-chat tracking, manual new chat, usage limit, response preference screen, preference dismissal, slow composer readiness, new-chat readiness, banner New chat rejection, consecutive rollovers')
 process.exit(0)

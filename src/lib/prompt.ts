@@ -46,6 +46,11 @@ export function buildInstructionText(config: InstructionConfig): string {
   parts.push(
     'Do not repeat or restate the question. Do not add greetings, preambles or closing remarks. Use clean markdown with short paragraphs and, where useful, bullet points.',
   )
+  // A single consolidated reply avoids asking the reader to pick between drafts.
+  // This cannot disable a platform preference screen; the extension handles that.
+  parts.push(
+    'Provide exactly one final, consolidated answer. Do not provide alternative versions or ask the user to choose between answers.',
+  )
   if (config.custom.trim()) parts.push(`Additional instructions: ${config.custom.trim()}`)
   return parts.join('\n')
 }

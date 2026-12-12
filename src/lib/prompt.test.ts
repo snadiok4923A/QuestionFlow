@@ -11,6 +11,13 @@ describe('prompt builder', () => {
     expect(prompt).toContain('Question:\nDefine cloud computing.')
   })
 
+  it('asks for one consolidated answer and no choice between versions', () => {
+    const prompt = buildQuestionPrompt(emptyQuestion('Define cloud computing.'), DEFAULT_INSTRUCTIONS)
+    expect(prompt).toContain(
+      'Provide exactly one final, consolidated answer. Do not provide alternative versions or ask the user to choose between answers.',
+    )
+  })
+
   it('appends per-question instructions', () => {
     const question = emptyQuestion('Explain IaaS.', { instructions: 'Use a table.' })
     const prompt = buildQuestionPrompt(question, DEFAULT_INSTRUCTIONS)

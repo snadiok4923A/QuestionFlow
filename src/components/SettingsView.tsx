@@ -202,6 +202,30 @@ export function SettingsView() {
         </div>
       </Card>
 
+      <Card
+        title="Automatic queue"
+        subtitle="How Auto Start handles a ChatGPT conversation that reached its length limit."
+      >
+        <div className="space-y-3 p-4">
+          <Toggle
+            id="auto-rollover"
+            checked={settings.autoRollover}
+            onChange={(value) => updateSettings({ autoRollover: value })}
+            label="Start a new chat when the conversation is full"
+            description="Only when ChatGPT says the conversation reached its length limit and offers New Chat. QuestionFlow checks the last prompt first and asks you when its outcome is unknown. Usage limits and rate limits always pause the queue."
+          />
+          <p className="text-[10px] leading-relaxed text-ink-3">
+            Completed answers, notes, selected questions and queue progress stay in this session.
+            One Auto Start click covers the new chat of the same run.
+          </p>
+          <p className="text-[10px] leading-relaxed text-ink-3">
+            If ChatGPT asks which response you prefer, the queue pauses. QuestionFlow does not
+            select a reply or send preference feedback. Questions flagged for review are always
+            held out of Auto Start until you clear the warning.
+          </p>
+        </div>
+      </Card>
+
       <Card title="Appearance & extraction" subtitle="How QuestionFlow looks and reads scanned pages.">
         <div className="space-y-4 p-4">
           <Field label="Theme">

@@ -209,12 +209,41 @@ export interface AutoTurnRequest {
   tabId?: number
 }
 export async function submitAutomaticTurn(payload: AutoTurnRequest): Promise<AutoTurnResult> {
-  return await request<AutoTurnResult>('auto-submit', payload, 8000) ??
+  // The extension may wait for a slow composer or send control before it answers.
+  return await request<AutoTurnResult>('auto-submit', payload, 20000) ??
     {ok:false,error:'submission-unconfirmed-check-chat'}
 }
 export async function readAutomaticTurn(payload: {runId:string;token:string;sessionId:string;questionId:string;tabId?:number}): Promise<AutoTurnResult> {
   return await request<AutoTurnResult>('auto-status', payload, 5000) ??
     {ok:false,error:'completion-unconfirmed-check-chat'}
+}
+
+/** Result of an explicit New Chat request in the ChatGPT tab. */
+export interface NewChatResult {
+  ok: boolean
+  /** Address of the ready conversation, or "" while ChatGPT still shows a new chat. */
+  conversation?: string
+  ready?: boolean
+  error?: string
+  detail?: string
+  /** The ChatGPT tab that answered. It can change when ChatGPT replaces its tab. */
+  tabId?: number
+}
+
+/**
+ * Asks the extension to click ChatGPT's own New Chat control and to clear its
+ * tracking of the previous conversation. It runs only inside an approved run and
+ * only after an explicit conversation-length notice.
+ */
+export async function openNewChat(payload: {
+  runId: string
+  sessionId: string
+  questionId: string
+  tabId?: number
+}): Promise<NewChatResult> {
+  // The extension waits up to 20 s for the new conversation to be ready.
+  return await request<NewChatResult>('auto-new-chat', payload, 25000) ??
+    { ok: false, error: 'new-chat-unconfirmed-check-chat' }
 }
 /**
  * Clears the extension's own duplicate guard for one question. The website calls

@@ -114,6 +114,47 @@ function countSubQuestions(text: string): number {
   return matches ? matches.length : 0
 }
 
+/**
+ * Lines that are never a question: links, page headers, watermarks and other
+ * document furniture. They are flagged for review instead of removed, so the
+ * user decides. The queue never sends a flagged question automatically.
+ */
+const NOISE_LINES: Array<{ test: RegExp; reason: string }> = [
+  { test: /^(?:https?:\/\/|www\.)\S+$/i, reason: 'Standalone link — not a question. Review or remove it.' },
+  { test: /^[\w.+-]+@[\w-]+\.[\w.]+$/i, reason: 'Email address — not a question. Review or remove it.' },
+  {
+    test: /\b(?:downloaded from|scanned by|courtesy of|all rights reserved|not for sale)\b/i,
+    reason: 'Watermark or credit line — not a question. Review before sending.',
+  },
+  { test: /^(?:page\s*)?\d{1,4}\s*(?:of|\/)\s*\d{1,4}$/i, reason: 'Page header or footer — not a question. Review before sending.' },
+  {
+    test: /^(?:question paper|question bank|model question(?: paper)?|sample (?:paper|question)|time allowed|maximum marks|total marks|instructions to candidates)\b/i,
+    reason: 'Exam header or cover line — not a question. Review before sending.',
+  },
+  {
+    test: /^(?:unit|chapter|section|subject|class|standard)\s*[-–:]?\s*(?:\d+|[ivx]+|[A-Z])$/i,
+    reason: 'Section header — not a question. Review before sending.',
+  },
+]
+
+/** Cheap OCR quality probe; it flags bad text, it never deletes it. */
+function ocrNoiseReason(text: string): string | undefined {
+  if (text.length < 8) return undefined
+  const letters = (text.match(/\p{L}/gu) ?? []).length
+  const symbols = (text.match(/[^\p{L}\p{N}\s]/gu) ?? []).length
+  if (symbols >= 4 && symbols / text.length > 0.35) {
+    return 'Mostly symbols — likely OCR noise. Review before sending.'
+  }
+  if (letters > 0 && text.length > 20 && letters / text.length < 0.35) {
+    return 'Low text quality — likely OCR noise. Review before sending.'
+  }
+  return undefined
+}
+
+function noiseReason(text: string): string | undefined {
+  return NOISE_LINES.find((entry) => entry.test.test(text))?.reason ?? ocrNoiseReason(text)
+}
+
 function finalize(candidate: Candidate): ExtractedQuestion | null {
   let text = candidate.text.replace(/\s+/g, ' ').trim()
   text = text.replace(/^[-–—•▪●◦*·]\s*/, '')
@@ -138,8 +179,11 @@ function finalize(candidate: Candidate): ExtractedQuestion | null {
 
   confidence = Math.max(0.05, Math.min(0.98, Number(confidence.toFixed(2))))
 
-  let reviewReason: string | undefined
-  if (confidence < 0.55) {
+  const noise = noiseReason(text)
+  if (noise) confidence = Math.min(confidence, 0.25)
+
+  let reviewReason: string | undefined = noise
+  if (!reviewReason && confidence < 0.55) {
     reviewReason = candidate.markerKind
       ? 'Weak question signal — check this was not answer text.'
       : 'No question number or question word — likely answer prose.'

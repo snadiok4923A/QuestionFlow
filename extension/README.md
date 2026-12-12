@@ -35,7 +35,7 @@ page  ◀──postMessage── site-bridge ◀──sendResponse────�
 
 Manual Start retains the original Send and Next workflow.
 
-## Auto Start (1.1.5)
+## Auto Start (1.1.9)
 
 Reload the updated extension and refresh both tabs. Keep exactly one ChatGPT tab open
 with an empty composer. Review and select the questions in QuestionFlow, then click
@@ -66,6 +66,44 @@ How a turn is identified:
 - If the Send control is missing or stays disabled, the script re-enters the text
   through the editor and then submits with Enter. It never clicks a disabled or
   ambiguous control.
+- One trusted Auto Start click approves the whole run, and the approval has no time
+  limit. A slow reconcile (or a queue that starts minutes later in the same run)
+  keeps the same run id, so it does not ask for approval again. A new Auto Start
+  needs a new click.
+- The composer is classified before each insert: empty, the expected prompt, an
+  earlier QuestionFlow insertion, a user draft, or not rendered yet. A user draft is
+  never overwritten and stops the run with `composer-has-user-draft`. A leftover
+  QuestionFlow prompt is replaced. A composer that is still rendering is waited for
+  up to 6 seconds, and the same node must stay usable for a short settle window. The
+  website retries `composer-not-found` twice, 2 seconds apart, with the same token,
+  because the extension has not created a turn yet. A page that stays without a
+  composer stops the run and keeps the question ready to send.
+- A conversation-length notice is separate from a usage or rate limit. When ChatGPT
+  says the conversation reached its limit, nothing is inserted and the run reports
+  `conversation-context-limit`. With the Settings option “Start a new chat when the
+  conversation is full” the website asks the extension to click ChatGPT's normal New
+  Chat control in the top-left sidebar. The New chat button inside the limit banner is
+  never used, because that button can start the next chat with a summary of the old
+  conversation. The extension waits for an empty conversation with a usable composer
+  and no limit banner, clears the tracking of the old conversation and sends the same
+  question once there. Multiple rollovers in one run are allowed. Usage, rate and
+  service limits still stop the queue; they never open a new chat.
+- A new chat that the user opens by hand is adopted at the next submission, because
+  a page with no turns is a fresh conversation, not a switch to another one.
+- New Chat is ready only after the page has finished loading, the chat shell is back,
+  no user turns are on screen, and one composer node has stayed usable for 500 ms.
+  The answering tab id is returned to the website, so a tab that ChatGPT replaced is
+  followed. A stale tab id falls back to the only ChatGPT tab, and the content script
+  still rejects a different conversation.
+- Protocol rule: ChatGPT can show a “which response do you prefer?” screen. The
+  extension detects it separately from generation. It clicks only a neutral Skip,
+  Dismiss or Continue control, never a thumb, a rating or a response card. If no
+  neutral control exists it reports `preference-choice-required`; the question is
+  paused with an explanation, and completed answers and progress are kept. The
+  prompt also asks for one consolidated answer, but that cannot switch off a
+  platform-level preference screen. QuestionFlow does not add a first-response
+  selection mode, because choosing a response sends preference feedback to ChatGPT
+  that QuestionFlow cannot verify or undo.
 
 ## Interrupted turns and deleted questions
 
@@ -84,9 +122,11 @@ When Auto Start reconciles an earlier run, a stored turn has one of three outcom
   keep the answer), **Skip** (never send), or **Retry (not sent)** after confirming
   that ChatGPT did not receive it. Retry asks for a second confirmation.
 
-A yellow **Review** badge is an extraction warning, not a failure. It does not stop
-the queue. Check the question text, then click the badge to clear the warning. A red
-error message means a technical stop; use the three recovery choices above.
+A yellow **Review** badge is an extraction warning, not a failure. Auto Start holds
+that question back, so a link, page header, watermark or OCR fragment is never sent
+as a prompt. Check the text, then click the badge to clear the warning; the question
+joins the next run. A red error message means a technical stop; use the three
+recovery choices above.
 
 Diagnostics: the website logs `[QF] queue: <stage>` for every submit, wait and stop,
 and the toast names the stage. The ChatGPT tab logs `[QF] submitted`, `[QF] turn …`,
@@ -108,6 +148,7 @@ node automation/turn-gate.test.mjs
 node automation/auto-queue.test.mjs
 node automation/queue-pipeline.test.mjs
 node automation/site-bridge.test.mjs
+npx vitest run
 ```
 
 All four load the real content scripts in a mocked browser. They never contact ChatGPT.
@@ -179,6 +220,13 @@ is enough in most cases.
 | Queue says “Outcome unknown” for a question | The extension no longer holds that turn. Check ChatGPT, then choose Answered, Skip or Retry (not sent) for the question. The other pending questions still run. |
 | A deleted question still appears or blocks the queue | Reload the QuestionFlow tab. Deletion now clears all tracking pointers; report a remaining case with the `[QF]` console lines. |
 | Queue stops with “connection was lost” | The extension was reloaded while the page was open. Reload the QuestionFlow tab, check ChatGPT, then press Auto Start. |
-| Queue stops with “extension is out of date” | An older extension is loaded. Reload the unpacked folder at version 1.1.5 on `chrome://extensions`, then reload both tabs. |
+| Queue says “ChatGPT has your own draft” | You typed something in the ChatGPT message box. QuestionFlow leaves it untouched. Clear or send that draft in ChatGPT, then press Auto Start. |
+| Queue says “the ChatGPT page was still starting” | The ChatGPT page did not show a usable message box in about 10 seconds. Open the ChatGPT tab, wait for the page to finish loading, then press Auto Start. Nothing was typed. |
+| Queue stops with “extension is out of date” | An older extension is loaded. Reload the unpacked folder at version 1.1.9 on `chrome://extensions`, then reload both tabs. |
 | Queue stops with “Send control was not usable” | Send that prompt by hand in ChatGPT, then press Auto Start again for the rest. |
-| Queue stops with “service limit” | ChatGPT reported a limit. Wait until it clears; the queue does not retry by itself. |
+| Queue stops with “service limit” | ChatGPT reported a usage or rate limit. Wait until it clears; the queue does not retry by itself and never opens a new chat for it. |
+| Queue stops at “conversation reached its length limit” | Turn on **Settings → Automatic queue → Start a new chat when the conversation is full**, or open a new ChatGPT chat yourself, then press Auto Start. |
+| QuestionFlow opened a new chat but the queue stopped | ChatGPT did not show a usable New Chat control, or the new page was not ready. Open a new chat yourself, check the last prompt in the old conversation, then press Auto Start. |
+| A question is paused with “sent in a different ChatGPT conversation” | The recorded prompt belongs to another conversation. Check that conversation, then choose Answered, Skip or Retry. QuestionFlow never resends it blind. |
+| Queue pauses with “ChatGPT asked you to choose between responses” | ChatGPT showed a response preference screen. Pick the answer in ChatGPT (or dismiss the screen), then choose Answered or Skip for that question. QuestionFlow does not choose or rate a reply. |
+| Auto Start skips a question with a yellow Review badge | The extractor flagged a link, header, watermark or OCR noise. Check the text, then click the amber Review badge on the Questions page to clear it. Flagged questions are never sent automatically. |

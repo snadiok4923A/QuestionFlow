@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppProvider, useApp, type AppContextValue } from './AppStore'
 import { DEFAULT_INSTRUCTIONS, type Session, type QuestionStatus } from '../types'
-import { fillWithExtension, submitAutomaticTurn, readAutomaticTurn, releaseAutomaticTurn } from '../lib/extension/bridge'
+import { fillWithExtension, submitAutomaticTurn, readAutomaticTurn, releaseAutomaticTurn, openNewChat } from '../lib/extension/bridge'
 import { loadSessions } from '../lib/db'
 
 vi.mock('../lib/document/parse', () => ({ parseFile: vi.fn(), textToPages: vi.fn() }))
@@ -20,6 +20,7 @@ vi.mock('../lib/extension/bridge', () => ({
   postSiteState: vi.fn(),
   submitAutomaticTurn: vi.fn(),
   readAutomaticTurn: vi.fn(),
+  openNewChat: vi.fn(),
   releaseAutomaticTurn: vi.fn(async () => ({ ok: true })),
   onExtensionLost: vi.fn(() => () => undefined),
 }))
@@ -436,4 +437,484 @@ describe('deleted and interrupted questions', () => {
     expect(app.session?.questions[1].status).toBe('completed')
     confirm.mockRestore()
   })
+})
+
+describe('run authorization, delayed reconciliation and tracking cleanup', () => {
+  async function connected() {
+    for (let i = 0; i < 40 && app.state.extension.connection !== 'connected'; i++) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
+    }
+    expect(app.state.extension.connection).toBe('connected')
+  }
+  async function waitFor(check: () => boolean, timeoutMs = 9000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (check()) return
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    }
+    throw new Error('timed out waiting for the automatic queue')
+  }
+  function submitted(statuses: QuestionStatus[]) {
+    const saved = fixture(statuses)
+    saved.questions[0].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
+    return saved
+  }
+
+  it('uses one approved run id for reconcile and every later submit', async () => {
+    const saved = submitted(['failed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    const statusRuns: string[] = []
+    const submitRuns: string[] = []
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => {
+      statusRuns.push(payload.runId)
+      return { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+    })
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => {
+      submitRuns.push(payload.runId)
+      return { ok: true, state: 'waiting', token: payload.token, tabId: 1 }
+    })
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions[1].status === 'completed' && !app.session?.running))
+    expect(submitRuns).toHaveLength(1)
+    expect(new Set([...statusRuns, ...submitRuns]).size).toBe(1)
+    expect(statusRuns[0]).not.toBe('run-old')
+  })
+
+  it('waits for a delayed earlier answer instead of failing the queue', async () => {
+    const saved = submitted(['failed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    let reads = 0
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => {
+      if (payload.questionId === 'q1') {
+        reads++
+        return reads === 1
+          ? { ok: true, state: 'generating', token: payload.token, tabId: 1 }
+          : { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+      }
+      return { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+    })
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')), 15000)
+    expect(reads).toBe(2)
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q2'])
+  }, 25000)
+
+  it('keeps completed answers and progress when an interrupted queue runs again', async () => {
+    const saved = fixture(['completed', 'failed', 'pending'])
+    saved.questions[0].answer = 'Finished note'
+    saved.questions[1].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => {
+      if (payload.questionId === 'q2') {
+        return { ok: false, state: 'failed', error: 'turn-not-found-check-chat' }
+      }
+      return { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+    })
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions[2].status === 'completed' && !app.session?.running))
+    expect(app.session?.questions[0].status).toBe('completed')
+    expect(app.session?.questions[0].answer).toBe('Finished note')
+    expect(app.session?.questions[1].status).toBe('paused')
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q3'])
+  }, 20000)
+
+  it('starts only one run when Auto Start is pressed again during the run', async () => {
+    await mount(['pending', 'pending', 'pending'])
+    await connected()
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'completed', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue(); app.startAutoQueue(); app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId))
+      .toEqual(['q1', 'q2', 'q3'])
+  }, 20000)
+
+  it('clears the tracking of a skipped interrupted question and releases its guard', async () => {
+    const saved = submitted(['failed', 'pending'])
+    saved.filledQuestionId = 'q1'
+    saved.autoPendingId = 'q1'
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await act(async () => { app.resolveQuestion('q1', 'skip'); await flush() })
+    expect(app.session?.questions[0].status).toBe('skipped')
+    expect(app.session?.questions[0].auto).toBeUndefined()
+    expect(app.session?.filledQuestionId).toBeUndefined()
+    expect(app.session?.autoPendingId).toBeUndefined()
+    expect(vi.mocked(releaseAutomaticTurn)).toHaveBeenCalledWith(
+      expect.objectContaining({ token: 'token-old', questionId: 'q1' }),
+    )
+  })
+
+  it('pauses an edited submitted question and keeps its token', async () => {
+    const saved = submitted(['failed'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await act(async () => { app.updateQuestion('q1', { text: 'New wording' }); await flush() })
+    expect(app.session?.questions[0].text).toBe('New wording')
+    expect(app.session?.questions[0].status).toBe('paused')
+    expect(app.session?.questions[0].auto?.token).toBe('token-old')
+    expect(app.session?.questions[0].error).toContain('changed after it was submitted')
+  })
+
+  it('continues in a new chat after a conversation length limit', async () => {
+    const saved = fixture(['completed', 'pending', 'pending'])
+    saved.questions[0].answer = 'Kept note'
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    let q2Reads = 0
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => {
+      if (payload.questionId !== 'q2') return { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+      q2Reads++
+      return q2Reads === 1
+        ? { ok: false, error: 'turn-not-recorded' }
+        : { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+    })
+    vi.mocked(submitAutomaticTurn)
+      .mockResolvedValueOnce({ ok: false, error: 'conversation-context-limit' })
+      .mockImplementation(async (payload) => ({ ok: true, state: 'waiting', token: payload.token, tabId: 1 }))
+    vi.mocked(openNewChat).mockResolvedValue({ ok: true, ready: true, conversation: '/c/new' })
+    await act(async () => { app.updateSettings({ autoRollover: true }); await flush() })
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    expect(vi.mocked(openNewChat)).toHaveBeenCalledTimes(1)
+    const ids = vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)
+    expect(ids.filter((id) => id === 'q2')).toHaveLength(2)
+    expect(app.session?.questions[0].answer).toBe('Kept note')
+  }, 20000)
+
+  it('supports two conversation rollovers in one run without repeating questions', async () => {
+    const saved = fixture(['pending', 'pending', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    const submits: Record<string, number> = {}
+    const limitedTokens = new Set<string>()
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => {
+      submits[payload.questionId] = (submits[payload.questionId] || 0) + 1
+      if ((payload.questionId === 'q1' || payload.questionId === 'q2') && submits[payload.questionId] === 1) {
+        limitedTokens.add(payload.token)
+        return { ok: false, error: 'conversation-context-limit' }
+      }
+      return { ok: true, state: 'waiting', token: payload.token, tabId: 1 }
+    })
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => {
+      if (limitedTokens.has(payload.token)) return { ok: false, error: 'turn-not-recorded' }
+      return { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+    })
+    vi.mocked(openNewChat).mockResolvedValue({ ok: true, ready: true, conversation: '/c/new' })
+    await act(async () => { app.updateSettings({ autoRollover: true }); await flush() })
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    expect(vi.mocked(openNewChat)).toHaveBeenCalledTimes(2)
+    expect(submits).toEqual({ q1: 2, q2: 2, q3: 1 })
+  }, 30000)
+
+  it('holds a full-conversation question as pending when automatic New Chat is off', async () => {
+    const saved = fixture(['completed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(submitAutomaticTurn).mockResolvedValue({ ok: false, error: 'conversation-context-limit' })
+    vi.mocked(readAutomaticTurn).mockResolvedValue({ ok: false, error: 'turn-not-recorded' })
+    await act(async () => { app.updateSettings({ autoRollover: false }); await flush() })
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(!app.session?.running))
+    expect(vi.mocked(openNewChat)).not.toHaveBeenCalled()
+    expect(app.session?.questions[1].status).toBe('pending')
+    expect(app.session?.questions[1].error).toContain('length limit')
+    expect(app.session?.questions[1].auto).toBeUndefined()
+  }, 20000)
+
+  it('sends the unsent question once after a manual New Chat, without a retry step', async () => {
+    const saved = fixture(['pending', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(submitAutomaticTurn).mockResolvedValueOnce({ ok: false, error: 'conversation-context-limit' })
+    vi.mocked(readAutomaticTurn).mockResolvedValue({ ok: false, error: 'turn-not-recorded' })
+    await act(async () => { app.updateSettings({ autoRollover: false }); await flush() })
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(!app.session?.running))
+    expect(app.session?.questions[0].status).toBe('pending')
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1'])
+    // The user opens a new ChatGPT chat by hand, then presses Auto Start again.
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'completed', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1', 'q1', 'q2'])
+    expect(vi.mocked(openNewChat)).not.toHaveBeenCalled()
+  }, 20000)
+
+  it('pauses on a service usage limit and never opens a new chat', async () => {
+    const saved = fixture(['completed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(submitAutomaticTurn).mockResolvedValue({ ok: false, error: 'service-restriction: usage limit reached' })
+    vi.mocked(readAutomaticTurn).mockResolvedValue({ ok: false, error: 'turn-not-recorded' })
+    await act(async () => { app.updateSettings({ autoRollover: true }); app.startAutoQueue() })
+    await waitFor(() => Boolean(!app.session?.running))
+    expect(vi.mocked(openNewChat)).not.toHaveBeenCalled()
+    expect(app.session?.questions[1].status).toBe('paused')
+  }, 20000)
+
+  it('asks for confirmation when the last prompt may already be in the conversation', async () => {
+    const saved = fixture(['completed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(submitAutomaticTurn).mockResolvedValue({ ok: false, error: 'conversation-context-limit' })
+    vi.mocked(readAutomaticTurn).mockResolvedValue({ ok: true, state: 'generating', token: 'token-q2', tabId: 1 })
+    await act(async () => { app.updateSettings({ autoRollover: true }); await flush() })
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(!app.session?.running))
+    expect(vi.mocked(openNewChat)).not.toHaveBeenCalled()
+    expect(app.session?.questions[1].status).toBe('paused')
+    expect(app.session?.questions[1].error).toContain('may already be in the conversation')
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.filter(([payload]) => payload.questionId === 'q2')).toHaveLength(1)
+  }, 20000)
+
+  it('keeps a prompt from another conversation paused instead of resending it', async () => {
+    const saved = submitted(['failed', 'pending', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => (
+      payload.questionId === 'q1'
+        ? { ok: true, state: 'failed', error: 'turn-elsewhere', token: payload.token, tabId: 1 }
+        : { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+    ))
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions[2].status === 'completed' && !app.session?.running))
+    expect(app.session?.questions[0].status).toBe('paused')
+    expect(app.session?.questions[0].error).toContain('different ChatGPT conversation')
+    expect(app.session?.questions[0].auto?.token).toBe('token-old')
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q2', 'q3'])
+  }, 20000)
+
+  it('releases old guards when the queue statuses are reset', async () => {
+    const saved = submitted(['failed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await act(async () => { app.resetStatuses(false); await flush() })
+    expect(app.session?.questions.map((q) => q.status)).toEqual(['pending', 'pending'])
+    expect(app.session?.questions.every((q) => q.auto === undefined)).toBe(true)
+    expect(vi.mocked(releaseAutomaticTurn)).toHaveBeenCalledWith(
+      expect.objectContaining({ token: 'token-old', questionId: 'q1' }),
+    )
+  })
+})
+
+describe('seventy-seven question simulated paper', () => {
+  async function connected() {
+    for (let i = 0; i < 40 && app.state.extension.connection !== 'connected'; i++) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
+    }
+    expect(app.state.extension.connection).toBe('connected')
+  }
+  async function waitFor(check: () => boolean, timeoutMs = 90000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (check()) return
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+    }
+    throw new Error('timed out waiting for the long automatic run')
+  }
+
+  it('completes 77 questions through rollovers, a preference pause, a connection loss and an interrupted turn', async () => {
+    const saved: Session = {
+      ...fixture(Array(77).fill('pending') as QuestionStatus[]),
+      id: 'session-long', activeQuestionId: 'q1',
+    }
+    // Three extraction flags: they must never be sent automatically.
+    for (const id of ['q10', 'q40', 'q70']) {
+      const question = saved.questions.find((q) => q.id === id)!
+      question.needsReview = true
+      question.reviewReason = 'Standalone link — not a question.'
+    }
+    // A question left unverifiable by an earlier page reload.
+    const interrupted = saved.questions.find((q) => q.id === 'q60')!
+    interrupted.status = 'paused'
+    interrupted.auto = { runId: 'run-before-reload', token: 'token-interrupted', tabId: 1, submittedAt: '' }
+
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+
+    const attempts = new Map<string, number>()
+    const submits: string[] = []
+    const reads = new Map<string, number>()
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => {
+      const count = (attempts.get(payload.questionId) ?? 0) + 1
+      attempts.set(payload.questionId, count)
+      submits.push(payload.questionId)
+      if ((payload.questionId === 'q20' || payload.questionId === 'q55') && count === 1) {
+        return { ok: false, error: 'conversation-context-limit' }
+      }
+      // One temporary bridge failure. The prompt did land in ChatGPT.
+      if (payload.questionId === 'q45' && count === 1) {
+        return { ok: false, error: 'extension-unreachable' }
+      }
+      return { ok: true, state: 'waiting', token: payload.token, tabId: 1 }
+    })
+    const readCount = (id: string) => {
+      const count = (reads.get(id) ?? 0) + 1
+      reads.set(id, count)
+      return count
+    }
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => {
+      const count = readCount(payload.questionId)
+      if (payload.questionId === 'q60') {
+        return { ok: false, state: 'failed', error: 'turn-not-found-check-chat' }
+      }
+      if (payload.questionId === 'q30' && count === 1) {
+        return { ok: true, state: 'failed', error: 'preference-choice-required', token: payload.token, tabId: 1 }
+      }
+      if ((payload.questionId === 'q20' || payload.questionId === 'q55') && count === 1) {
+        return { ok: false, state: 'failed', error: 'turn-not-found-check-chat' }
+      }
+      return { ok: true, state: 'completed', token: payload.token, tabId: 1 }
+    })
+    vi.mocked(openNewChat).mockResolvedValue({ ok: true, ready: true, conversation: '/c/new' })
+    await act(async () => { app.updateSettings({ autoRollover: true }); await flush() })
+
+    // Phase 1: the run stops at the response preference screen.
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(!app.session?.running))
+    expect(app.session?.questions.find((q) => q.id === 'q30')?.status).toBe('paused')
+    expect(app.session?.questions.find((q) => q.id === 'q30')?.error).toContain('choose between responses')
+    expect(app.session?.questions.filter((q) => q.status === 'completed').length).toBeGreaterThan(20)
+    expect(vi.mocked(openNewChat)).toHaveBeenCalledTimes(1)
+
+    // The user settles the preference question in ChatGPT and keeps the progress.
+    await act(async () => { app.resolveQuestion('q30', 'answered'); await flush() })
+
+    // Phase 2: the next run stops on the temporary connection failure.
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(!app.session?.running))
+    expect(app.session?.questions.find((q) => q.id === 'q45')?.status).toBe('failed')
+    expect(app.session?.questions.find((q) => q.id === 'q45')?.auto?.token).toBeTruthy()
+
+    // Phase 3: reconcile finds the landed answer, then the rest of the paper runs.
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(!app.session?.running), 90000)
+
+    const questions = app.session!.questions
+    const byId = (id: string) => questions.find((q) => q.id === id)!
+    expect(vi.mocked(openNewChat)).toHaveBeenCalledTimes(2)
+    expect(byId('q45').status).toBe('completed')
+    expect(byId('q60').status).toBe('paused')
+    expect(byId('q60').auto?.token).toBe('token-interrupted')
+    for (const id of ['q10', 'q40', 'q70']) {
+      expect(submits).not.toContain(id)
+      expect(byId(id).needsReview).toBe(true)
+      expect(byId(id).status).toBe('pending')
+    }
+    expect(questions.filter((q) => q.status === 'completed')).toHaveLength(73)
+    expect(questions.filter((q) => q.status === 'pending')).toHaveLength(3)
+    expect(questions.filter((q) => q.status === 'paused')).toHaveLength(1)
+    // 73 sendable questions, plus one extra attempt for each of the two rollovers.
+    expect(submits).toHaveLength(75)
+    expect(submits.filter((id) => id === 'q20')).toHaveLength(2)
+    expect(submits.filter((id) => id === 'q55')).toHaveLength(2)
+    expect(submits.filter((id) => id === 'q45')).toHaveLength(1)
+    expect(new Set(submits).size).toBe(73)
+    expect(app.session?.running).toBe(false)
+  }, 240000)
+})
+
+describe('chat readiness and status synchronization', () => {
+  async function connected() {
+    for (let i = 0; i < 40 && app.state.extension.connection !== 'connected'; i++) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
+    }
+    expect(app.state.extension.connection).toBe('connected')
+  }
+  async function waitFor(check: () => boolean, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (check()) return
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)) })
+    }
+    throw new Error('timed out waiting for the queue state')
+  }
+
+  it('waits for a slow composer instead of stopping the queue', async () => {
+    await mount(['pending', 'pending'])
+    await connected()
+    const attempts: string[] = []
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => {
+      attempts.push(payload.questionId)
+      if (payload.questionId === 'q1' && attempts.filter((id) => id === 'q1').length <= 2) {
+        return { ok: false, error: 'composer-not-found' }
+      }
+      return { ok: true, state: 'waiting', token: payload.token, tabId: 1 }
+    })
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'completed', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    expect(attempts.filter((id) => id === 'q1')).toHaveLength(3)
+    expect(attempts.filter((id) => id === 'q2')).toHaveLength(1)
+    expect(app.session?.running).toBe(false)
+    expect(app.session?.questions.some((q) => q.status === 'processing')).toBe(false)
+  }, 25000)
+
+  it('shows an interrupted tracked turn as paused, never as Processing', async () => {
+    const saved = fixture(['processing', 'pending'])
+    saved.questions[0].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    expect(app.session?.running).toBe(false)
+    expect(app.session?.questions[0].status).toBe('paused')
+    expect(app.session?.questions[0].auto?.token).toBe('token-old')
+    expect(app.session?.questions.some((q) => q.status === 'processing')).toBe(false)
+  })
+
+  it('follows the tab that answered the new chat', async () => {
+    const saved = fixture(['completed', 'pending'])
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(submitAutomaticTurn)
+      .mockResolvedValueOnce({ ok: false, error: 'conversation-context-limit' })
+      .mockImplementation(async (payload) => ({ ok: true, state: 'waiting', token: payload.token, tabId: 9 }))
+    vi.mocked(readAutomaticTurn)
+      .mockResolvedValueOnce({ ok: false, error: 'turn-not-recorded' })
+      .mockImplementation(async (payload) => ({ ok: true, state: 'completed', token: payload.token, tabId: 9 }))
+    vi.mocked(openNewChat).mockResolvedValue({ ok: true, ready: true, conversation: '/c/new', tabId: 9 })
+    await act(async () => { app.updateSettings({ autoRollover: true }); await flush() })
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    const calls = vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload)
+    expect(calls.filter((payload) => payload.questionId === 'q2')).toHaveLength(2)
+    expect(calls[calls.length - 1].tabId).toBe(9)
+    expect(app.session?.running).toBe(false)
+  }, 25000)
 })

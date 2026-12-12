@@ -279,7 +279,10 @@ function serviceRestriction() {
     all[turn.token] = {
       token: turn.token, runId: turn.runId, sessionId: turn.sessionId, questionId: turn.questionId,
       prompt: turn.prompt, userId: turn.userId || "", clicked: true, clickedAt: turn.clickedAt || Date.now(),
-      state: turn.state, at: Date.now()
+      state: turn.state, at: Date.now(),
+      // The address this prompt belongs to, so a later status check can tell a
+      // new conversation from the one that holds the answer.
+      conversation: (turn.tracker && turn.tracker.conversation) || conversationRoute(location.pathname)
     }
     const tokens = Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(0, TURN_STORE_LIMIT)
     const trimmed = {}
@@ -304,10 +307,21 @@ function serviceRestriction() {
     return rect.width > 0 && rect.height > 0
   }
 
+  /**
+   * A composer is usable only when it is on screen, attached to the document and
+   * not disabled. A node that is being replaced during a page or chat transition
+   * can be visible for a moment, so the caller also asks for a settle check.
+   */
+  function composerReady(el) {
+    if (!el || !el.isConnected) return false
+    if (el.getAttribute && el.getAttribute("aria-disabled") === "true") return false
+    return visible(el)
+  }
+
   function findComposer() {
     for (const selector of COMPOSER_SELECTORS) {
       const found = document.querySelector(selector)
-      if (found && visible(found)) return found
+      if (found && composerReady(found)) return found
     }
     return null
   }
@@ -447,6 +461,81 @@ function serviceRestriction() {
     return `${payload.questionId || ""}::${payload.prompt || payload.questionText || ""}`
   }
 
+  // Prompts that QuestionFlow itself put in the composer. A leftover insertion
+  // from an interrupted run may be replaced; any other text is the user's own
+  // draft and is never overwritten.
+  const ownPrompts = new Map()
+  // A new ChatGPT chat can take several seconds to render its editor. The wait
+  // is bounded, and nothing is typed until a stable composer is found.
+  const COMPOSER_WAIT_MS = 6000
+
+  function rememberOwnPrompt(text) {
+    const value = normalize(text)
+    if (!value) return
+    ownPrompts.set(value, Date.now())
+    for (const [entry, at] of ownPrompts) {
+      if (Date.now() - at > TURN_STORE_TTL_MS) ownPrompts.delete(entry)
+    }
+  }
+
+  async function isOwnPrompt(text) {
+    const value = normalize(text)
+    if (!value) return false
+    if (ownPrompts.has(value)) return true
+    for (const entry of ownPrompts.keys()) {
+      if (value.endsWith(entry.slice(-160))) return true
+    }
+    // A stored turn survives an extension reload, so its prompt stays ours.
+    const all = await readTurnStore()
+    return Object.values(all).some(record => record.prompt && value.endsWith(record.prompt))
+  }
+
+  function clearComposer(el) {
+    if (!el) return
+    try {
+      if (el instanceof HTMLTextAreaElement) setNativeValue(el, "")
+      else {
+        el.textContent = ""
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }))
+      }
+    } catch {
+      /* composer may be read-only */
+    }
+  }
+
+  /**
+   * Classifies the composer without changing it:
+   * empty / same / own (a leftover QuestionFlow insertion) / user-draft / unavailable.
+   * A composer that is not rendered yet is waited for, so a slow page is not a
+   * draft. The caller decides what to do with each state.
+   */
+  async function composerState(expected) {
+    const until = Date.now() + COMPOSER_WAIT_MS
+    let el = findComposer()
+    while (!el && Date.now() < until) {
+      await sleep(100)
+      el = findComposer()
+    }
+    if (!el) return { el: null, state: "unavailable", text: "" }
+    // Wait until the same node is stable for a moment. A composer that is
+    // swapped during navigation is not ready for text yet.
+    let stableSince = Date.now()
+    while (Date.now() < until) {
+      await sleep(120)
+      const again = findComposer()
+      if (!again) { el = null; break }
+      if (again !== el) { el = again; stableSince = Date.now(); continue }
+      if (Date.now() - stableSince >= 360) break
+    }
+    if (!composerReady(el)) return { el: null, state: "unavailable", text: "" }
+    const text = normalize(readComposer(el))
+    if (!text) return { el, state: "empty", text }
+    const wanted = normalize(expected)
+    if (wanted && text === wanted) return { el, state: "same", text }
+    if (await isOwnPrompt(text)) return { el, state: "own", text }
+    return { el, state: "user-draft", text }
+  }
+
   async function fillComposer(payload) {
     const key = fingerprint(payload)
     const last = FILL_LOG.get(key)
@@ -454,16 +543,23 @@ function serviceRestriction() {
       return { ok: true, duplicate: true }
     }
 
-    const composer = findComposer()
-    if (!composer) {
-      return { ok: false, error: "composer-not-found" }
-    }
-
     const text = payload.prompt || payload.questionText || ""
     if (!text.trim()) return { ok: false, error: "empty-prompt" }
 
+    const place = await composerState(text)
+    if (place.state === "unavailable") {
+      return { ok: false, error: "composer-not-found" }
+    }
+    if (place.state === "user-draft") {
+      // The user typed something. Leave it exactly as it is.
+      return { ok: false, error: "composer-has-user-draft" }
+    }
+    if (place.state === "own") clearComposer(place.el)
+    const composer = place.el
+
     const inserted = await insertText(composer, text)
     if (!inserted) return { ok: false, error: "insert-failed" }
+    rememberOwnPrompt(text)
 
     FILL_LOG.set(key, Date.now())
     for (const [entry, at] of FILL_LOG) {
@@ -568,6 +664,174 @@ function serviceRestriction() {
   }
 
   const shown = (selector, root = document) => Array.from(root.querySelectorAll(selector)).filter(onScreen)
+
+  // A conversation-length notice is not a usage limit: ChatGPT offers a new chat
+  // and the queue may continue there. Usage, rate and service limits never match
+  // this pattern; they stop the queue.
+  const CONTEXT_LIMIT_TEXT = /(?:conversation|chat)\b[^.]{0,80}(?:too long|is full|maximum length|max length|length limit|token limit|context limit|reached (?:its |the )?(?:maximum|limit))|(?:maximum|maximum length|limit for|max length)[^.]{0,60}(?:conversation|chat)\b|(?:maximum|max) context (?:length|window)|context (?:length|window)[^.]{0,40}(?:full|exceeded|reached)|start a new (?:chat|conversation)\b[^.]{0,60}(?:continue|too long)/i
+  const CONTEXT_BANNER_SELECTOR = '[role="dialog"], [role="alert"], [role="status"], [data-testid*="toast"], [data-testid*="banner"], [data-testid*="notice"]'
+  function contextLimitNotice() {
+    if (serviceRestriction()) return ""
+    const nodes = Array.from(document.querySelectorAll(CONTEXT_BANNER_SELECTOR)).filter(onScreen)
+    for (const node of nodes) {
+      const text = plainText(node)
+      if (!text || text.length > 700) continue
+      // Usage, rate and service limits are never a conversation length limit.
+      if (/(usage|message|rate|hourly|daily)[^.]{0,25}(limit|cap)|too many requests|upgrade to (?:plus|pro)|try again (?:at|later)/i.test(text)) continue
+      if (CONTEXT_LIMIT_TEXT.test(text)) return text.slice(0, 140)
+    }
+    return ""
+  }
+
+  /**
+   * A platform-level response preference prompt. It is not an answer state and
+   * must not be confused with ordinary generation. QuestionFlow never chooses a
+   * reply or rates one; it uses a normal Skip, Dismiss or Continue control, and
+   * otherwise stops so the user can decide.
+   */
+  const PREFERENCE_TEXT = /(which (?:response|answer) do you prefer|which (?:of (?:these|the two) )?(?:responses|answers) do you (?:prefer|like)|prefer (?:this|that|the (?:first|second)) (?:response|answer)|choose (?:the )?(?:better|preferred) (?:response|answer)|tell us which response)/i
+  function preferenceScreen() {
+    const nodes = Array.from(document.querySelectorAll('[role="dialog"], [data-testid*="preference"], [data-testid*="response-compare"], [data-testid*="response-comparison"]')).filter(onScreen)
+    for (const node of nodes) {
+      const text = plainText(node)
+      if (text && text.length <= 700 && PREFERENCE_TEXT.test(text)) return { node, text }
+    }
+    return null
+  }
+  const PREFERENCE_DISMISS = /^(?:skip|dismiss|not now|no thanks|choose later|later|continue|keep (?:the )?(?:current|this) (?:response|answer))$/i
+  /** Clicks only a neutral exit control, never a rating, thumb or a response card. */
+  function dismissPreference(screen) {
+    if (!screen) return ""
+    const controls = Array.from(screen.node.querySelectorAll('button, [role="button"]')).filter(visible)
+    for (const control of controls) {
+      const label = normalize([control.getAttribute("aria-label"), plainText(control)].filter(Boolean).join(" "))
+      if (!label) continue
+      if (/thumb|like|dislike|rate|rating|good|bad|first response|second response/i.test(label)) continue
+      if (!PREFERENCE_DISMISS.test(label)) continue
+      try {
+        control.click()
+        log("dismissed a response preference screen with", label)
+        return label
+      } catch {
+        return ""
+      }
+    }
+    return ""
+  }
+
+  const NEW_CHAT_SELECTOR = 'a[data-testid="create-new-chat-button"], button[data-testid="create-new-chat-button"], a[data-testid="new-chat-button"], button[data-testid="new-chat-button"], a[aria-label="New chat" i], button[aria-label="New chat" i], a[title="New chat" i], button[title="New chat" i]'
+  const SIDEBAR_SELECTOR = 'nav, aside, [data-testid*="sidebar"], [id*="sidebar"], [class*="sidebar" i]'
+  const BANNER_NODE_SELECTOR = '[role="dialog"], [role="alert"], [data-testid*="banner"], [data-testid*="notice"], [class*="banner" i]'
+  /**
+   * The New chat button offered inside the conversation-full banner carries a
+   * summary of the old conversation. QuestionFlow never clicks it, because the
+   * next answer must come from a clean conversation.
+   */
+  function insideConversationBanner(el) {
+    let node = el.parentElement
+    for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
+      if (node === document.body || node === document.documentElement) return false
+      if (node.matches && node.matches(BANNER_NODE_SELECTOR)) return true
+      if (depth <= 3) {
+        const text = plainText(node)
+        if (text && text.length <= 700 && CONTEXT_LIMIT_TEXT.test(text)) return true
+      }
+    }
+    return false
+  }
+  /**
+   * The normal New Chat control in the top-left sidebar. A control inside the
+   * conversation-full banner is rejected, so the fresh chat starts empty.
+   */
+  function newChatControl() {
+    const candidates = []
+    for (const el of shown(NEW_CHAT_SELECTOR)) {
+      const label = [el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("data-testid"), plainText(el)].filter(Boolean).join(" ")
+      if (!/new chat|new conversation|new-chat/i.test(label)) continue
+      if (insideConversationBanner(el)) continue
+      candidates.push(el)
+    }
+    let best = null
+    let bestScore = -1
+    for (const el of candidates) {
+      const rect = el.getBoundingClientRect()
+      let score = 0
+      try { if (el.closest(SIDEBAR_SELECTOR)) score += 3 } catch { /* layout only */ }
+      if (rect.left < (window.innerWidth || 0) / 2) score += 1
+      if (rect.top < 220) score += 1
+      if (score > bestScore) { best = el; bestScore = score }
+    }
+    return best
+  }
+  /** A short diagnostic name for the control that was found. */
+  function newChatSource(el) {
+    try {
+      if (el.closest(SIDEBAR_SELECTOR)) return "sidebar"
+      if (el.closest('[data-testid*="top"]')) return "top toolbar"
+    } catch { /* diagnostics only */ }
+    return "page"
+  }
+
+  /**
+   * Drops tracking that names the previous conversation. The question list,
+   * answers and queue progress live in the website, so they are not touched.
+   */
+  function resetTracking() {
+    activeAuto = null
+    runRoutes.clear()
+    sentQuestions.clear()
+    turnIndex.clear()
+    for (const turn of autoTurns.values()) {
+      clearInterval(turn.timer)
+      turn.observer?.disconnect()
+      if (turn.onClick) document.removeEventListener("click", turn.onClick, true)
+    }
+    autoTurns.clear()
+    void writeTurnStore({})
+  }
+
+  /**
+   * Clicks New Chat, then waits for a fully started empty conversation: the page
+   * has finished loading, the chat shell is back, and one composer node has stayed
+   * usable for a short settle window. Only then is the old tracking cleared.
+   */
+  async function openNewChat() {
+    const control = newChatControl()
+    if (!control) {
+      log("no usable sidebar New chat control", contextLimitNotice() ? "(limit banner control rejected)" : "")
+      return {ok:false, error:"new-chat-control-not-found"}
+    }
+    const previous = normalizeRoute(location.pathname)
+    log("opening a new chat from the", newChatSource(control), "| previous:", previous)
+    try { control.click() } catch { return {ok:false, error:"new-chat-click-failed"} }
+    const until = Date.now() + 20000
+    let candidate = null
+    let stableSince = 0
+    while (Date.now() < until) {
+      const composer = findComposer()
+      const shell = document.readyState !== "loading" && Boolean(newChatControl())
+      const empty = roleElements("user").filter(onScreen).length === 0
+      const conversation = conversationRoute(location.pathname)
+      // A new chat must no longer show the old conversation address.
+      const switched = !previous || previous === "/" || conversation !== previous
+      if (composer && shell && empty && switched && !busy() && !contextLimitNotice()) {
+        if (candidate !== composer) { candidate = composer; stableSince = 0 }
+        if (!stableSince) stableSince = Date.now()
+        if (Date.now() - stableSince >= 500) {
+          resetTracking()
+          log("new chat ready", conversation || "(new-chat screen)", "| layout:", layoutName())
+          return {ok:true, ready:true, conversation}
+        }
+      } else {
+        candidate = null
+        stableSince = 0
+      }
+      await sleep(150)
+    }
+    log("new chat was not ready in time", normalizeRoute(location.pathname),
+      contextLimitNotice() ? "(limit banner still shown)" : "")
+    return {ok:false, error:"new-chat-not-ready"}
+  }
   const busy = () => shown(STOP_SELECTOR).length > 0
   const roleTurns = (role) => {
     const entries = roleElements(role)
@@ -611,12 +875,7 @@ function serviceRestriction() {
         // Take back our own insertion so a retry starts from an empty composer.
         const composer = findComposer()
         if (composer && turn.promptText && normalize(readComposer(composer)) === normalize(turn.promptText)) {
-          try {
-            composer.textContent = ""
-            composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }))
-          } catch {
-            /* composer may be read-only */
-          }
+          clearComposer(composer)
         }
       }
       if (activeAuto === turn) activeAuto = null
@@ -686,6 +945,25 @@ function serviceRestriction() {
       const composer = findComposer()
       const restricted = serviceRestriction()
       const error = restricted ? "service-restriction: " + restricted : undefined
+      // A response preference screen interrupts the turn. Only a neutral exit is
+      // clicked; a choice or a rating is left to the user.
+      const preference = preferenceScreen()
+      if (preference) {
+        if (!turn.preferenceSeenAt) turn.preferenceSeenAt = now
+        if (!turn.preferenceDismissedAt || now - turn.preferenceDismissedAt >= 3000) {
+          const dismissed = dismissPreference(preference)
+          if (dismissed) {
+            turn.preferenceDismissedAt = now
+            turn.preferenceSeenAt = null
+          } else if (!turn.preferenceDismissedAt && now - turn.preferenceSeenAt >= 4000) {
+            log("response preference screen needs the user", String(turn.token).slice(0, 8))
+            finishAuto(turn, {state:"failed", error:"preference-choice-required"})
+            return
+          }
+        }
+        // Never report completion while the preference prompt still blocks it.
+        if (preferenceScreen()) return
+      }
       const before = turn.state
       const status = turn.observe({
         now, busy: streaming,
@@ -720,9 +998,22 @@ function serviceRestriction() {
     if (!stored.clicked) {
       return {ok:false, state:"failed", error:"turn-not-submitted-check-chat", token: stored.token, submitted:false}
     }
+    const currentRoute = conversationRoute(location.pathname)
+    if (stored.conversation && currentRoute && stored.conversation !== currentRoute) {
+      // The recorded prompt belongs to another conversation. Its outcome cannot
+      // be checked here, so the website asks the user instead of resending it.
+      log("recorded turn is in another conversation", String(stored.token).slice(0, 8), stored.conversation, "->", currentRoute)
+      return {ok:true, state:"failed", error:"turn-elsewhere", token: stored.token, submitted:true, recovered:true, detail:"submitted in another conversation"}
+    }
     const user = roleElements("user").filter(onScreen).find(el => plainText(el).includes(stored.prompt))
     if (!user) {
       return {ok:true, state:"failed", error:"turn-not-found-check-chat", token: stored.token, submitted:true, detail:"own-question-turn"}
+    }
+    const preference = preferenceScreen()
+    if (preference) {
+      const dismissed = dismissPreference(preference)
+      log("recovered turn found a response preference screen", String(stored.token).slice(0, 8), dismissed || "no neutral exit")
+      return {ok:true, state:"failed", error:"preference-choice-required", token: stored.token, submitted:true, recovered:true, detail:"response-preference-screen"}
     }
     const assistants = roleElements("assistant").filter(onScreen)
     const assistant = assistantAfter(user, assistants, true)
@@ -758,19 +1049,48 @@ function serviceRestriction() {
     if (activeAuto || busy()) return {ok:false,error:"another-answer-is-in-progress"}
     // The previous answer's turn proves that this is still the same conversation,
     // even when ChatGPT gave the new chat its address after that answer settled.
-    if (!sameConversation(runRoutes.get(payload.runId))) {
-      log("run rejected: conversation changed", key)
-      return {ok:false,error:"conversation-changed"}
+    const anchor = runRoutes.get(payload.runId)
+    if (!sameConversation(anchor)) {
+      // A fresh chat has no turns: the user may have opened one after the last
+      // conversation reached its limit. Adopt it and drop the stale tracking.
+      if (!busy() && roleElements("user").filter(onScreen).length === 0) {
+        log("adopted the new chat opened by the user", key)
+        resetTracking()
+      } else {
+        log("run rejected: conversation changed", key)
+        return {ok:false,error:"conversation-changed"}
+      }
     }
     if (sentQuestions.has(key)) {
       log("duplicate submission blocked", key)
       return {ok:false,error:"question-already-submitted-check-chat"}
     }
     if (sentQuestions.size >= 2000) return {ok:false,error:"session-safety-limit-check-chat"}
-    const composer = findComposer()
-    if (!composer || normalize(readComposer(composer))) return {ok:false,error:"composer-not-empty-or-unavailable"}
     const text = payload.prompt
     if (typeof text !== "string" || !text.trim()) return {ok:false,error:"empty-prompt"}
+    // An explicit conversation-length notice means this prompt cannot be sent in
+    // this chat. Nothing was inserted, so the website may continue in a new chat.
+    const contextLimit = contextLimitNotice()
+    if (contextLimit) {
+      log("conversation context limit", key, contextLimit)
+      return {ok:false,error:"conversation-context-limit",detail:contextLimit,newChat:Boolean(newChatControl())}
+    }
+    // Distinguish a slow page from a draft that belongs to the user. Our own
+    // leftover prompt may be replaced; anything else stops the queue untouched.
+    const place = await composerState(text)
+    if (place.state === "unavailable") {
+      log("composer unavailable", key)
+      return {ok:false,error:"composer-not-found",detail:"composer not rendered"}
+    }
+    if (place.state === "user-draft") {
+      log("composer holds the user's own draft", key)
+      return {ok:false,error:"composer-has-user-draft"}
+    }
+    if (place.state === "own") {
+      log("replacing a leftover QuestionFlow insertion", key)
+      clearComposer(place.el)
+    }
+    const composer = place.el
     const turn = {token,runId:payload.runId,sessionId:payload.sessionId,questionId:payload.questionId,
       state:"waiting",clicked:false,prompt:normalize(text).slice(-160),promptText:text,signature:"",lostSince:null,
       routePath:normalizeRoute(location.pathname),tracker:createConversationTracker(location.pathname),
@@ -785,6 +1105,7 @@ function serviceRestriction() {
         finishAuto(turn,{state:"failed",error:"prompt-insertion-not-confirmed"})
         return snapshotAuto(turn)
       }
+      rememberOwnPrompt(text)
       // A composer update may land before React enables the Send control.
       // Wait for readiness, never click a disabled or ambiguous control.
       const findSend = () => {
@@ -798,6 +1119,8 @@ function serviceRestriction() {
         let outcome = { button: null, reason: "send-control-not-found" }
         while (Date.now() < deadline) {
           if (busy()) return { button: null, reason: "another-answer-is-in-progress" }
+          const contextLimit = contextLimitNotice()
+          if (contextLimit) return { button: null, reason: "conversation-context-limit", detail: contextLimit }
           if (newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
             return { button: null, reason: "conversation-turn-changed" }
           }
@@ -831,6 +1154,13 @@ function serviceRestriction() {
         sendByEnter = await waitForNewUserTurn(turn, 2000)
       }
       if (!outcome.button && !sendByEnter) {
+        if (outcome.reason === "conversation-context-limit") {
+          // Nothing was sent. Take back our insertion and let the website decide
+          // whether to open a new chat, so a fresh conversation starts clean.
+          if (normalize(readComposer(composer)) === normalize(text)) clearComposer(composer)
+          finishAuto(turn,{state:"failed",error:"conversation-context-limit"})
+          return {ok:false,error:"conversation-context-limit",detail:String(outcome.detail || ""),newChat:Boolean(newChatControl())}
+        }
         const detail = outcome.reason === "send-control-not-found" ? outcome.reason + " [" + describeComposerControls(composer) + "]" : outcome.reason
         finishAuto(turn,{state:"failed",error:detail})
         return snapshotAuto(turn)
@@ -898,6 +1228,13 @@ function serviceRestriction() {
         .then((stored) => stored ? recoverStatus(stored) : {ok:false,error:"turn-not-found-check-chat"})
         .then(sendResponse)
         .catch(() => sendResponse({ok:false,error:"status-unavailable-check-chat"}))
+      return true
+    }
+    if (message.type === "QF_NEW_CHAT") {
+      // Only used after an explicit conversation-length notice. A live answer is
+      // never abandoned.
+      if (activeAuto || busy()) { sendResponse({ok:false,error:"another-answer-is-in-progress"}); return }
+      openNewChat().then(sendResponse).catch(() => sendResponse({ok:false,error:"new-chat-not-ready"}))
       return true
     }
     if (message.type === "QF_AUTO_RELEASE") {

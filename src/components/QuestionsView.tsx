@@ -589,7 +589,12 @@ function QuestionRow({
         )}
 
         {question.reviewReason && !editing && (
-          <p className="mt-1 text-[10px] leading-relaxed text-amber-300/80">{question.reviewReason}</p>
+          <p className="mt-1 text-[10px] leading-relaxed text-amber-300/80">
+            {question.reviewReason}
+            {question.needsReview && question.status === 'pending' && (
+              <span className="text-amber-200/70"> Auto Start holds this question until you clear the warning.</span>
+            )}
+          </p>
         )}
         {question.answer && !editing && (
           <p className="mt-1 line-clamp-1 text-[10px] text-emerald-300/70">

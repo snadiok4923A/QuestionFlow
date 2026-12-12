@@ -175,11 +175,12 @@ async function autoRequest(type, payload, sender) {
   const tabs = await api.tabs.query({url:CHATGPT_PATTERNS})
   let chat = typeof payload.tabId === "number" ? tabs.find(t => t.id === payload.tabId) :
     type === "QF_AUTO_SUBMIT" && tabs.length === 1 ? tabs[0] : null
-  // A status poll may follow a tab that ChatGPT itself replaced (open in new
-  // tab). Fall back to the only ChatGPT tab instead of losing the live answer.
-  if (!chat && type !== "QF_AUTO_SUBMIT" && tabs.length === 1) chat = tabs[0]
+  // ChatGPT can replace its tab during a New Chat, so a recorded tab id may be
+  // stale. Fall back to the only ChatGPT tab; the content script still checks
+  // that the conversation on screen is the one this run is allowed to use.
+  if (!chat && tabs.length === 1) chat = tabs[0]
   if (!chat || typeof chat.id !== "number") return {ok:false,error:"open-exactly-one-chatgpt-tab-or-restore-original"}
-  if (type === "QF_AUTO_SUBMIT" && !(await ensureChatScript(chat))) return {ok:false,error:"chatgpt-unreachable"}
+  if ((type === "QF_AUTO_SUBMIT" || type === "QF_NEW_CHAT") && !(await ensureChatScript(chat))) return {ok:false,error:"chatgpt-unreachable"}
   const ask = async () => {
     try {
       const result = await api.tabs.sendMessage(chat.id,{type,payload})
@@ -263,6 +264,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "QF_AUTO_SUBMIT":
     case "QF_AUTO_STATUS":
     case "QF_AUTO_RELEASE":
+    case "QF_NEW_CHAT":
       respond(autoRequest(message.type,message.payload || {},sender))
       return true
     case "QF_FILL":

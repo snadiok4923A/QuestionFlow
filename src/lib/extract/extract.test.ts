@@ -248,12 +248,16 @@ describe('duplicate detection', () => {
 })
 
 describe('cover credits in smart extraction', () => {
-  it('drops an OCR cover credit without losing the numbered questions on later pages', () => {
+  it('keeps an OCR cover credit but flags it instead of deleting it', () => {
     const questions = extractQuestionsSmart([
       page('• For CSE and AIML - Debkanta Study Zone', 1),
       page('1. Define cloud computing.\n2. Explain the NIST model.', 2),
     ])
-    expect(questions.map(q => q.text)).toEqual(['Define cloud computing.', 'Explain the NIST model.'])
+    const credit = questions.find(q => q.text.includes('Study Zone'))
+    expect(credit?.needsReview).toBe(true)
+    expect(credit?.reviewReason).toContain('Cover credit')
+    const real = questions.filter(q => !q.needsReview).map(q => q.text)
+    expect(real).toEqual(['Define cloud computing.', 'Explain the NIST model.'])
   })
 
   it('preserves real first-page questions and unnumbered topic prompts', () => {
@@ -267,5 +271,28 @@ describe('cover credits in smart extraction', () => {
 
   it('does not treat a standalone unnumbered document as a cover', () => {
     expect(extractQuestionsSmart([page('• For CSE and AIML - Debkanta Study Zone')])).toHaveLength(1)
+  })
+})
+
+describe('document noise is flagged for review', () => {
+  it('flags numbered links and watermark lines instead of sending them', () => {
+    const doc = `1. https://example.com/paper.pdf
+2. Downloaded from www.example.com
+3. Define cloud computing. (5 marks)`
+    const questions = extractQuestions([page(doc)])
+    const flagged = questions.filter((q) => q.needsReview)
+    expect(flagged).toHaveLength(2)
+    for (const question of flagged) expect(question.reviewReason).toBeTruthy()
+    const real = questions.find((q) => q.text.includes('Define cloud computing'))
+    expect(real?.needsReview).toBeFalsy()
+  })
+
+  it('flags a low-quality OCR line as noise', () => {
+    const doc = `1. Define cloud computing.
+2. asdf ## ~~ @@ ~~~~ ## || qw`
+    const questions = extractQuestions([page(doc)])
+    const noise = questions.find((q) => q.text.includes('~~'))
+    expect(noise?.needsReview).toBe(true)
+    expect(noise?.reviewReason).toContain('OCR')
   })
 })
