@@ -8,11 +8,11 @@
  */
 (function () {
   const api = globalThis.browser ?? globalThis.chrome
-  if (globalThis.__qfSiteBridge) {
-    announce()
+  // A repeated injection must use the already initialized bridge.
+  if (globalThis.__qfSiteBridge?.announce) {
+    globalThis.__qfSiteBridge.announce()
     return
   }
-  globalThis.__qfSiteBridge = true
 
   const REQUEST = "questionflow:request"
   const RESPONSE = "questionflow:response"
@@ -36,38 +36,55 @@
     }
   }
 
+  const bridgeId = crypto.randomUUID()
+  let disconnected = false
+  const bridge = { announce }
+  globalThis.__qfSiteBridge = bridge
+
+  function runtimeAlive() {
+    try { return Boolean(api?.runtime?.id) } catch { return false }
+  }
+
+  function clearReady() {
+    const root = document.documentElement
+    if (root.getAttribute("data-questionflow-bridge-id") !== bridgeId) return
+    root.removeAttribute("data-questionflow-extension")
+    root.removeAttribute("data-questionflow-bridge-id")
+  }
+
+  function disconnect() {
+    if (disconnected) return
+    disconnected = true
+    window.removeEventListener("message", onPageMessage)
+    window.removeEventListener("pageshow", onPageShow)
+    window.removeEventListener("pagehide", clearReady)
+    document.removeEventListener("click", onClick, true)
+    try { api.runtime.onMessage.removeListener(onRuntimeMessage) } catch {}
+    clearReady()
+    if (globalThis.__qfSiteBridge === bridge) delete globalThis.__qfSiteBridge
+  }
+
+  function invalidated(error) {
+    return !runtimeAlive() || /extension context invalidated/i.test(String(error?.message || error || ""))
+  }
+
   function announce() {
-    try {
-      document.documentElement.setAttribute("data-questionflow-extension", "ready")
-    } catch {
-      /* ignore */
-    }
+    if (disconnected || !runtimeAlive()) { disconnect(); return }
+    document.documentElement.setAttribute("data-questionflow-bridge-id", bridgeId)
+    document.documentElement.setAttribute("data-questionflow-extension", "ready")
     post({ source: READY, version: version() })
   }
 
-  announce()
-
-  window.addEventListener("pageshow", (event) => {
-    if (event && event.persisted) {
-      globalThis.__qfSiteBridge = true
-      announce()
-    }
-  })
-
-  window.addEventListener("pagehide", () => {
-    try {
-      document.documentElement.removeAttribute("data-questionflow-extension")
-    } catch {
-      /* ignore */
-    }
-  })
+  function onPageShow(event) {
+    if (event?.persisted) announce()
+  }
 
   // A new automatic run is authorized only by a real click on the Auto Start control.
   let autoGrantAt = 0
   let authorizedRun = null
-  document.addEventListener("click", event => {
+  function onClick(event) {
     if (event.isTrusted && event.target?.closest?.("[data-qf-auto-start]")) autoGrantAt = Date.now()
-  }, true)
+  }
 
   async function handleRequest(data) {
     try {
@@ -94,31 +111,53 @@
       }
       return { ok: false, error: "unknown-action" }
     } catch (error) {
+      if (invalidated(error)) disconnect()
       return { ok: false, error: (error && error.message) || "extension-unavailable" }
     }
   }
 
-  window.addEventListener("message", (event) => {
-    if (event.source !== window) return
+  async function publishState(state) {
+    // Chrome may throw synchronously before returning a Promise.
+    try {
+      await api.runtime.sendMessage({ type: "QF_SITE_STATE", state })
+    } catch (error) {
+      if (invalidated(error)) disconnect()
+    }
+  }
+
+  function onPageMessage(event) {
+    if (disconnected || !runtimeAlive()) { disconnect(); return }
+    if (event.source !== window || event.origin !== window.location.origin) return
     const data = event.data
     if (!data || typeof data.source !== "string") return
 
     if (data.source === REQUEST && typeof data.id === "string") {
       handleRequest(data).then((result) => {
-        post({ source: RESPONSE, id: data.id, data: result })
+        if (!disconnected) post({ source: RESPONSE, id: data.id, data: result })
       })
       return
     }
 
     if (data.source === STATE) {
-      api.runtime.sendMessage({ type: "QF_SITE_STATE", state: data.state }).catch(() => {})
+      void publishState(data.state)
     }
-  })
+  }
 
-  api.runtime.onMessage.addListener((message) => {
+  function onRuntimeMessage(message) {
     if (!message) return
     if (message.type === "QF_COMMAND" && typeof message.command === "string") {
       post({ source: COMMAND, command: message.command })
     }
-  })
+  }
+
+  window.addEventListener("message", onPageMessage)
+  window.addEventListener("pageshow", onPageShow)
+  window.addEventListener("pagehide", clearReady)
+  document.addEventListener("click", onClick, true)
+  try {
+    api.runtime.onMessage.addListener(onRuntimeMessage)
+    announce()
+  } catch (error) {
+    disconnect()
+  }
 })()
