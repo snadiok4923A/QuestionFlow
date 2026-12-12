@@ -1,3 +1,45 @@
+// Conversation identity is separate from generation status. New-chat routing can
+// briefly use a placeholder or replace a provisional URL. Never follow an unrelated
+// conversation: a changed candidate must retain the same acknowledged user turn.
+function classifyConversationRoute(origin, pathname) {
+  const path = pathname.replace(/\/+$/, "") || "/";
+  const kind = path === "/" ? "home" : path === "/c" ? "initializing" :
+    /^\/c\/[^/]+$/.test(path) ? "conversation" : "unsupported";
+  return {origin, kind, route: origin + path};
+}
+
+function createConversationGuard(initial) {
+  let candidate = null, userId = null, stableSince = null;
+  const fail = detail => ({ready:false,error:"conversation-changed:" + detail});
+  return function observe(route, newUserId, now) {
+    if (route.origin !== initial.origin) return fail("origin");
+    if (initial.kind === "conversation") {
+      return route.route === initial.route ? {ready:true,route:initial.route} : fail("existing-chat");
+    }
+    if (initial.kind !== "home" || route.kind === "unsupported") return fail("unsupported-route");
+    if (userId && newUserId && newUserId !== userId) return fail("user-turn-changed");
+    const sameUser = Boolean(userId && newUserId === userId);
+    if (!userId && newUserId) userId = newUserId;
+    if (route.kind !== "conversation") {
+      // Do not mark a response complete on an unbound or transitional URL.
+      if (candidate && !sameUser) return fail("left-new-chat");
+      stableSince = null;
+      return {ready:false};
+    }
+    if (candidate && candidate !== route.route && !sameUser) return fail("new-chat-id-changed");
+    if (candidate !== route.route) {
+      candidate = route.route;
+      stableSince = null;
+    }
+    if (!newUserId || newUserId !== userId) {
+      stableSince = null;
+      return {ready:false};
+    }
+    if (stableSince === null) stableSince = now;
+    return {ready: now - stableSince >= 1000, route:candidate};
+  };
+}
+
 function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, totalTimeoutMs = 600000) {
   let sawBusy = false, idleSince = null, terminal = null;
   return function observe(s) {
@@ -229,7 +271,8 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
     return new Map(entries.map(el => [el.getAttribute("data-message-id") || el, el]))
   }
   const newTurns = (role, baseline) => Array.from(roleTurns(role)).filter(([id]) => !baseline.has(id)).map(([, el]) => el)
-  const currentRoute = () => location.origin + location.pathname
+  const routeInfo = () => classifyConversationRoute(location.origin, location.pathname)
+  const currentRoute = () => routeInfo().route
   function snapshotAuto(turn) {
     return {ok: true, state: turn.state, error: turn.error, token: turn.token}
   }
@@ -249,18 +292,16 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
   function observeAuto(turn) {
     if (turn.state === "completed" || turn.state === "failed") return
     try {
-      const route = currentRoute()
-      if (route !== turn.route) {
-        // Creating a new chat can replace the root URL once. Never follow other navigation.
-        if (turn.route === location.origin + "/" && /^\/c\/[^/]+\/?$/.test(location.pathname)) {
-          turn.route = route
-        } else {
-          finishAuto(turn, {state:"failed",error:"conversation-changed"})
-          return
-        }
-      }
       const users = newTurns("user", turn.users)
       const assistants = newTurns("assistant", turn.assistants)
+      const at = Date.now()
+      const userId = users.length === 1 ? users[0].getAttribute("data-message-id") : null
+      const route = turn.routeGuard(routeInfo(), userId, at)
+      if (route.error) {
+        finishAuto(turn, {state:"failed",error:route.error})
+        return
+      }
+      if (route.ready) turn.route = route.route
       const assistant = assistants[0]
       const scope = assistant?.closest('article, [data-testid^="conversation-turn-"]')
       const composer = findComposer()
@@ -268,7 +309,7 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
       const error = users.length > 1 ? "unexpected-extra-user-turn" :
         assistants.length > 1 ? "ambiguous-assistant-turn" : alert ? "page-alert-check-chatgpt" : undefined
       finishAuto(turn, turn.observe({
-        now: Date.now(), busy: busy(), userAdded: users.length === 1,
+        now: at, busy: busy(), userAdded: users.length === 1 && route.ready,
         assistantAdded: assistants.length === 1,
         finishedControl: Boolean(scope && shown(FINISHED_SELECTOR, scope).length),
         ready: Boolean(composer && !normalize(readComposer(composer))), error
@@ -286,14 +327,16 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
     }
     if (autoTurns.has(token)) return snapshotAuto(autoTurns.get(token))
     if (activeAuto || busy()) return {ok:false,error:"another-answer-is-in-progress"}
-    if (runRoutes.has(payload.runId) && runRoutes.get(payload.runId) !== currentRoute()) return {ok:false,error:"conversation-changed"}
+    if (runRoutes.has(payload.runId) && runRoutes.get(payload.runId) !== currentRoute()) return {ok:false,error:"conversation-changed:between-questions"}
+    const initialRoute = routeInfo()
+    if (!["home", "conversation"].includes(initialRoute.kind)) return {ok:false,error:"unsupported-chat-route"}
     if (sentQuestions.has(key)) return {ok:false,error:"question-already-submitted-check-chat"}
     if (sentQuestions.size >= 2000) return {ok:false,error:"session-safety-limit-check-chat"}
     const composer = findComposer()
     if (!composer || normalize(readComposer(composer))) return {ok:false,error:"composer-not-empty-or-unavailable"}
     const text = payload.prompt
     if (typeof text !== "string" || !text.trim()) return {ok:false,error:"empty-prompt"}
-    const turn = {token,runId:payload.runId,state:"waiting",route:currentRoute(),users:roleTurns("user"),
+    const turn = {token,runId:payload.runId,state:"waiting",route:initialRoute.route,routeGuard:createConversationGuard(initialRoute),users:roleTurns("user"),
       assistants:roleTurns("assistant"),alerts:new Set(shown('[role="alert"]'))}
     activeAuto = turn
     autoTurns.set(token, turn)
@@ -308,7 +351,7 @@ function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 15000, 
       let button = null
       let reason = "send-control-not-found"
       while (true) {
-        if (currentRoute() !== turn.route) { reason = "conversation-changed"; break }
+        if (currentRoute() !== turn.route) { reason = "conversation-changed:before-submit"; break }
         if (busy()) { reason = "another-answer-is-in-progress"; break }
         if (newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
           reason = "conversation-turn-changed"; break
