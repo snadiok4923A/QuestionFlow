@@ -125,7 +125,7 @@ export async function fetchExtensionStatus(): Promise<ExtensionInfo> {
     chatGptTitle?: string
     detail?: string
   }>('status')
-  if (!result) {
+  if (!result?.ok) {
     return { connection: 'missing', chatGptOpen: false, chatGptReady: false }
   }
   return {
