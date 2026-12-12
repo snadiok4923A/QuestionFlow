@@ -16,7 +16,8 @@ assert.equal(observe(g,6000),'completed','a turn that finished before the first 
 
 g = gate(0)
 assert.equal(observe(g,100,{assistantAdded:false}),'waiting')
-assert.equal(observe(g,20000,{assistantAdded:false}),'failed','generation start required when no answer appears')
+assert.equal(observe(g,20000,{assistantAdded:false}),'waiting','a slow start is not a failure yet')
+assert.equal(observe(g,45000,{assistantAdded:false}),'failed','generation start required when no answer appears')
 
 g = gate(0)
 assert.equal(observe(g,100,{busy:true}),'generating')

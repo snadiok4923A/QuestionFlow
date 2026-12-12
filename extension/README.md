@@ -35,22 +35,52 @@ page  ◀──postMessage── site-bridge ◀──sendResponse────�
 
 Manual Start retains the original Send and Next workflow.
 
-## Experimental Auto Start (1.1.0)
+## Auto Start (1.1.4)
 
 Reload the updated extension and refresh both tabs. Keep exactly one ChatGPT tab open
 with an empty composer. Review and select the questions in QuestionFlow, then click
 **Auto Start** in its bottom bar. The queue submits one prompt, observes visible
 generation and completion controls, and advances only after a confirmed status and
 a short settling window. Pause/Stop prevents the next submission; an already in-flight
-turn may finish. Resume uses **Auto Resume**. Uncertain turns, missing controls,
-navigation, timeouts or alerts stop the queue without automatic retries.
-Review ChatGPT before retrying any failed or interrupted turn. The feature is local
-and experimental; live-site behavior is not yet verified. Do not bypass service
-limits or restrictions. The old manual mode remains available.
+turn may finish. Resume uses **Auto Resume**. A missing completion signal, a real
+conversation switch, a timeout or a service restriction stops the queue without an
+automatic retry. Review ChatGPT before retrying any failed or interrupted turn.
 
-Regression: `node automation/turn-gate.test.mjs` and `node automation/auto-queue.test.mjs`
-from the repository root. The second file loads this content script in a mocked browser;
-it never contacts ChatGPT.
+How a turn is identified:
+
+- Our own user turn is matched by message id, then by its text. The address bar is
+  only a hint: while our turn is on screen, a rewritten address (a new chat getting
+  its final id) is not a conversation switch.
+- Hidden or duplicate turn nodes are ignored. They no longer fail a good answer.
+- Completion needs the Stop control to be gone, a finished assistant reply, an
+  empty composer and a settling window. A finished-looking reply that still streams
+  is not completion.
+- A sent turn is stored in `chrome.storage.local` for 45 minutes. After an extension
+  reload the stored record and the visible page are enough to report the result, so
+  Auto Start after a reload can reconcile a sent question instead of resending it.
+- If the Send control is missing or stays disabled, the script re-enters the text
+  through the editor and then submits with Enter. It never clicks a disabled or
+  ambiguous control.
+
+Diagnostics: the website logs `[QF] queue: <stage>` for every submit, wait and stop,
+and the toast names the stage. The ChatGPT tab logs `[QF] submitted`, `[QF] turn …`,
+`[QF] generation status` and `[QF] conversation switch`. `QF_PING` returns the last
+20 log lines and the last five turn states to the background worker.
+
+Service limits and other restrictions are never bypassed. Only visible controls and
+visible turn identity are observed; reply text is never read.
+
+Regression, from the repository root:
+
+```
+node automation/turn-gate.test.mjs
+node automation/auto-queue.test.mjs
+node automation/queue-pipeline.test.mjs
+node automation/site-bridge.test.mjs
+```
+
+All four load the real content scripts in a mocked browser. They never contact ChatGPT.
+Live-site behavior is not verified by them.
 
 ## Install — Chrome / Edge / Brave (Load unpacked)
 
@@ -114,3 +144,8 @@ is enough in most cases.
 | Popup says “Open a ChatGPT tab” | Open `https://chatgpt.com` and keep it in a tab. |
 | “ChatGPT is open but its message box was not found” | Reload the ChatGPT tab; ChatGPT changed its composer markup. |
 | Question inserted twice | Press **Next** in QuestionFlow after answering; the composer is only refilled for a different question. |
+| Queue stops with “conversation changed” | Your ChatGPT tab moved to another conversation. Open the original conversation, check the answer, then press Reset interrupted. |
+| Queue stops with “connection was lost” | The extension was reloaded while the page was open. Reload the QuestionFlow tab, check ChatGPT, then press Auto Start. |
+| Queue stops with “extension is out of date” | An older extension is loaded. Reload the unpacked folder at version 1.1.4 on `chrome://extensions`, then reload both tabs. |
+| Queue stops with “Send control was not usable” | Send that prompt by hand in ChatGPT, then press Auto Start again for the rest. |
+| Queue stops with “service limit” | ChatGPT reported a limit. Wait until it clears; the queue does not retry by itself. |

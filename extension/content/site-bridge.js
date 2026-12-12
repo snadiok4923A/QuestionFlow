@@ -1,4 +1,24 @@
 /**
+ * One trusted Auto Start click authorizes one run id for a short window. The run
+ * id covers every submit and status call until the user starts a new run.
+ */
+function createAutoGrant(windowMs = 5000) {
+  let grantedAt = 0
+  let runId = null
+  return {
+    click(at = Date.now()) { grantedAt = at },
+    allow(id, at = Date.now()) {
+      if (runId && runId === id) return true
+      if (!grantedAt || at - grantedAt > windowMs) return false
+      runId = id
+      grantedAt = 0
+      return true
+    },
+    get run() { return runId },
+  }
+}
+
+/**
  * Site bridge — runs on the QuestionFlow website only.
  *
  * Content scripts live in an isolated world, so the page and the extension talk
@@ -57,6 +77,9 @@
   function disconnect() {
     if (disconnected) return
     disconnected = true
+    // Tell the page immediately, so a running queue stops with a clear reason
+    // instead of waiting for a timeout and blaming the question.
+    post({ source: "questionflow:extension-lost", reason: "extension-reloaded" })
     try { window.removeEventListener("message", onPageMessage) } catch {}
     try { window.removeEventListener("pageshow", onPageShow) } catch {}
     try { window.removeEventListener("pagehide", clearReady) } catch {}
@@ -84,10 +107,9 @@
   }
 
   // A new automatic run is authorized only by a real click on the Auto Start control.
-  let autoGrantAt = 0
-  let authorizedRun = null
+  const grant = createAutoGrant()
   function onClick(event) {
-    if (event.isTrusted && event.target?.closest?.("[data-qf-auto-start]")) autoGrantAt = Date.now()
+    if (event.isTrusted && event.target?.closest?.("[data-qf-auto-start]")) grant.click()
   }
 
   async function handleRequest(data) {
@@ -101,13 +123,9 @@
       if (data.action === "auto-submit" || data.action === "auto-status") {
         const runId = data.payload?.runId
         if (typeof runId !== "string" || !runId) return {ok:false,error:"invalid-run"}
-        if (authorizedRun !== runId) {
-          if (data.action !== "auto-submit" || !autoGrantAt || Date.now()-autoGrantAt > 5000) {
-            return {ok:false,error:"auto-start-requires-user-click"}
-          }
-          authorizedRun = runId
-          autoGrantAt = 0
-        }
+        // A status call right after a reload reconciles a submitted question,
+        // so either automatic action may claim the single click grant.
+        if (!grant.allow(runId)) return {ok:false,error:"auto-start-requires-user-click"}
         return await api.runtime.sendMessage({type:data.action === "auto-submit" ? "QF_AUTO_SUBMIT" : "QF_AUTO_STATUS",payload:data.payload})
       }
       if (data.action === "auto-release") {
@@ -116,10 +134,18 @@
       if (data.action === "focus") {
         return await api.runtime.sendMessage({ type: "QF_FOCUS" })
       }
-      return { ok: false, error: "unknown-action:" + String(data.action).slice(0, 80) }
+      return { ok: false, error: "unknown-action:" + String(data.action).slice(0, 80), version: version() }
     } catch (error) {
-      if (invalidated(error)) disconnect()
-      return { ok: false, error: (error && error.message) || "extension-unavailable" }
+      const result = { ok: false, error: (error && error.message) || "extension-unavailable", version: version() }
+      if (invalidated(error)) {
+        // Answer the pending request before the bridge disconnects, then tell
+        // the page that this bridge is gone. A silent timeout would look like a
+        // failed question instead of a disconnected extension.
+        post({ source: RESPONSE, id: data.id, data: result })
+        disconnect()
+        return null
+      }
+      return result
     }
   }
 
@@ -144,6 +170,7 @@
 
     if (data.source === REQUEST && typeof data.id === "string") {
       handleRequest(data).then((result) => {
+        if (result === null) return
         if (!disconnected && document.documentElement.getAttribute("data-questionflow-bridge-id") === bridgeId) post({ source: RESPONSE, id: data.id, data: result })
       })
       return

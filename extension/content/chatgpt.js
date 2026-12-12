@@ -4,7 +4,7 @@
  * A turn that finished before the first poll is accepted after a longer settle,
  * so a fast answer is not reported as "generation start not confirmed".
  */
-function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 20000, totalTimeoutMs = 600000, lateSettleMs = 5000) {
+function createCompletionGate(startAt, settleMs = 1800, startTimeoutMs = 45000, totalTimeoutMs = 600000, lateSettleMs = 5000) {
   let sawBusy = false, idleSince = null, terminal = null;
   return function observe(s) {
     if (terminal) return terminal;
@@ -55,9 +55,10 @@ function isOnScreen(el) {
 
 /**
  * Decides whether a URL change is the new chat receiving its address or a real
- * conversation switch. The first address that appears while our submitted turn
- * is on screen belongs to our turn. A later change to a different durable
- * conversation is a switch candidate; the caller adds a grace window.
+ * conversation switch. The address bar is only a hint: while our own submitted
+ * turn is on screen, any address belongs to our conversation. ChatGPT can
+ * rewrite a new chat from a provisional id to its final id more than once, and
+ * that is never a switch. A switch removes our turn from the page instead.
  */
 function createConversationTracker(pathname) {
   let currentPath = normalizeRoute(pathname)
@@ -71,18 +72,22 @@ function createConversationTracker(pathname) {
       if (path === currentPath) return "same"
       currentPath = path
       const next = conversationRoute(path)
+      if (turnVisible && next) {
+        const kind = conversation && conversation !== next ? "rekeyed" : "initialized"
+        conversation = next
+        adopted = true
+        return kind
+      }
       if (!next) return conversation ? "left" : "same"
       if (conversation === next) return "same"
-      // The new chat receives its address while our own turn is on screen. Only
-      // the first such change belongs to this turn; a later one is a switch.
-      if (!adopted && turnVisible) { adopted = true; conversation = next; return "initialized" }
       if (!conversation) { adopted = true; conversation = next; return "initialized" }
       return "switched"
     },
     adopt(nextPathname) {
       const next = conversationRoute(nextPathname)
       if (next) { conversation = next; adopted = true }
-    }
+    },
+    get adopted() { return adopted }
   }
 }
 
@@ -118,6 +123,35 @@ function signatureOf(el) {
   return text.slice(-160)
 }
 
+/**
+ * The assistant reply that follows our own user turn, or the newest reply.
+ * Duplicate or hidden turn nodes are ignored instead of treated as an error.
+ */
+function assistantAfter(userEl, assistants) {
+  if (!assistants || !assistants.length) return null
+  if (userEl) {
+    const order = Array.from(document.querySelectorAll('[data-message-author-role="user"],[data-message-author-role="assistant"]')).filter(isOnScreen)
+    const at = order.indexOf(userEl)
+    if (at >= 0) {
+      const after = order.slice(at + 1).find(el => el.getAttribute("data-message-author-role") === "assistant")
+      if (after) return after
+    }
+  }
+  return assistants[assistants.length - 1]
+}
+
+/** A visible service restriction, so the queue stops instead of waiting. */
+function serviceRestriction() {
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(isOnScreen)
+  for (const dialog of dialogs) {
+    const text = String(dialog.innerText || dialog.textContent || "").replace(/\s+/g, " ")
+    if (/(usage limit|message limit|limit reached|reached your|try again later|upgrade to|too many requests|temporarily unavailable)/i.test(text)) {
+      return text.trim().slice(0, 90)
+    }
+  }
+  return ""
+}
+
 /** QuestionFlow composer insertion and optional user-started sequential submission.
  * The automatic mode observes visible generation controls and turn identities only.
  * It never reads assistant text, uses private endpoints, or bypasses limits.
@@ -139,6 +173,70 @@ function signatureOf(el) {
   const FILL_LOG = new Map()
   const FILL_TTL_MS = 10 * 60 * 1000
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  // Turn records outlive a content-script restart, so a queue that survives an
+  // extension reload or re-injection can still verify its submitted question.
+  // Only identifiers and the prompt already sent to ChatGPT are stored.
+  const TURN_STORE_KEY = "qfAutoTurnsV1"
+  const TURN_STORE_TTL_MS = 45 * 60 * 1000
+  const TURN_STORE_LIMIT = 20
+
+  function storageArea() {
+    try { return (api && api.storage && api.storage.local) || null } catch { return null }
+  }
+
+  async function readTurnStore() {
+    const area = storageArea()
+    if (!area) return {}
+    try {
+      const stored = await area.get(TURN_STORE_KEY)
+      const all = stored && stored[TURN_STORE_KEY]
+      if (!all || typeof all !== "object") return {}
+      const now = Date.now()
+      const fresh = {}
+      for (const [token, record] of Object.entries(all)) {
+        if (record && typeof record.at === "number" && now - record.at < TURN_STORE_TTL_MS) fresh[token] = record
+      }
+      return fresh
+    } catch {
+      return {}
+    }
+  }
+
+  async function writeTurnStore(next) {
+    const area = storageArea()
+    if (!area) return
+    try {
+      await area.set({ [TURN_STORE_KEY]: next })
+    } catch {
+      /* storage is optional; a live turn still works */
+    }
+  }
+
+  async function rememberTurn(turn) {
+    if (!turn || !turn.clicked) return
+    const all = await readTurnStore()
+    all[turn.token] = {
+      token: turn.token, runId: turn.runId, sessionId: turn.sessionId, questionId: turn.questionId,
+      prompt: turn.prompt, userId: turn.userId || "", clicked: true, clickedAt: turn.clickedAt || Date.now(),
+      state: turn.state, at: Date.now()
+    }
+    const tokens = Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(0, TURN_STORE_LIMIT)
+    const trimmed = {}
+    for (const token of tokens) trimmed[token] = all[token]
+    await writeTurnStore(trimmed)
+  }
+
+  async function forgetTurn(token) {
+    const all = await readTurnStore()
+    if (all[token]) { delete all[token]; await writeTurnStore(all) }
+  }
+
+  async function recallTurn(token, key) {
+    const all = await readTurnStore()
+    if (token && all[token]) return all[token]
+    return Object.values(all).find(record => key && record.sessionId + ":" + record.questionId === key) || null
+  }
 
   function visible(el) {
     if (!el || el.disabled) return false
@@ -247,6 +345,42 @@ function signatureOf(el) {
     }
 
     return textLanded(el, text)
+  }
+
+  /** Re-enters the text through the editor command, which real editors observe. */
+  function resyncComposer(el, text) {
+    try {
+      el.focus()
+      selectAllContents(el)
+      let done = false
+      try { done = document.execCommand("insertText", false, text) } catch { done = false }
+      if (!done && !textLanded(el, text)) el.textContent = text
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }))
+    } catch {
+      /* the caller checks the composer again */
+    }
+  }
+
+  /** Sends the prompt from the editor itself, for layouts without a Send control. */
+  function pressEnter(el) {
+    for (const type of ["keydown", "keypress", "keyup"]) {
+      try {
+        el.dispatchEvent(new KeyboardEvent(type, {
+          key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true
+        }))
+      } catch {
+        /* keyboard events are best effort */
+      }
+    }
+  }
+
+  async function waitForNewUserTurn(turn, ms) {
+    const until = Date.now() + ms
+    while (Date.now() < until) {
+      if (newTurns("user", turn.users).filter(onScreen).length > 0) return true
+      await sleep(100)
+    }
+    return false
   }
 
   function fingerprint(payload) {
@@ -382,8 +516,10 @@ function signatureOf(el) {
           prompt: turn.prompt || ""
         })
       }
+      void rememberTurn(turn)
       // Nothing left this page, so this question was never sent and may be retried.
       if (status.state === "failed" && !turn.clicked) {
+        void forgetTurn(turn.token)
         const key = turn.sessionId + ":" + turn.questionId
         sentQuestions.delete(key)
         if (turnIndex.get(key) === turn) turnIndex.delete(key)
@@ -403,22 +539,41 @@ function signatureOf(el) {
     }
   }
 
+  /** Our own user turn: by id, then by text, then as the only fresh turn. */
+  function findOurUserTurn(turn, users) {
+    let user = null
+    if (turn.userId) user = users.find(el => messageId(el) === turn.userId) || null
+    if (!user && turn.signature) user = users.find(el => signatureOf(el) === turn.signature) || null
+    // ChatGPT can give the sent message a new data-message-id after the server
+    // acknowledgement, so text is the durable identity.
+    if (!user && turn.prompt) user = users.find(el => signatureOf(el) === turn.prompt) || null
+    // Before our own turn is seen, the only fresh turn is the prompt we just
+    // sent, even when a stale address still names the previous conversation.
+    // After that, an unknown single turn belongs to someone else.
+    if (!user && users.length === 1 && !turn.userSeen) user = users[0]
+    // A virtualised list can unmount and remount the turn with a new node.
+    if (!user && turn.userSeen && turn.prompt) {
+      const all = shown('[data-message-author-role="user"]')
+      user = all.find(el => signatureOf(el) === turn.prompt) || null
+    }
+    return user
+  }
+
   function observeAuto(turn) {
     if (turn.state === "completed" || turn.state === "failed") return
     try {
       const now = Date.now()
       const users = newTurns("user", turn.users).filter(onScreen)
-      const navigation = turn.tracker.observe(location.pathname, turn.userSeen || users.length > 0)
-      // A switch is a state, not an event: the address keeps pointing at another
-      // conversation after the first change, so check it on every sample.
+      const assistants = newTurns("assistant", turn.assistants).filter(onScreen)
+      const currentRoute = conversationRoute(location.pathname)
+      const awayNow = Boolean(turn.tracker.conversation) && currentRoute !== turn.tracker.conversation
+      const user = findOurUserTurn(turn, users)
+      // The page, not the address bar, decides identity: a visible own turn is
+      // proof that the address belongs to this conversation.
+      turn.tracker.observe(location.pathname, Boolean(user))
+      if (user) turn.tracker.adopt(location.pathname)
       const away = Boolean(turn.tracker.conversation) &&
         conversationRoute(location.pathname) !== turn.tracker.conversation
-      let user = null
-      if (turn.userId) user = users.find(el => messageId(el) === turn.userId) || null
-      if (!user && turn.signature) user = users.find(el => signatureOf(el) === turn.signature) || null
-      // ChatGPT can give the sent message a new data-message-id after the server
-      // acknowledgement. One fresh turn in our own conversation is still ours.
-      if (!user && users.length === 1 && !away && navigation !== "switched") user = users[0]
       const streaming = busy()
       if (user) {
         if (!turn.userId) turn.userId = messageId(user)
@@ -426,39 +581,71 @@ function signatureOf(el) {
         if (!turn.userSeen) log("submission acknowledged in the page", String(turn.token).slice(0, 8))
         turn.userSeen = true
         turn.lostSince = null
-      } else if (turn.lostSince === null) {
+      } else if (turn.userSeen && turn.lostSince === null) {
         turn.lostSince = now
       }
       if (away) {
-        // A different conversation is on screen and our turn is gone. Stop only
-        // after a grace window so a transient address rewrite is not a switch.
+        // Only a missing own turn plus another address counts as a switch, and
+        // only after a grace window so an address rewrite is not a switch.
         if (turn.lostSince !== null && now - turn.lostSince >= VANISH_GRACE_MS) {
           log("conversation switch", turn.tracker.conversation, "->", normalizeRoute(location.pathname))
           finishAuto(turn, {state:"failed",error:"conversation-changed"})
         }
         return
       }
-      const assistants = newTurns("assistant", turn.assistants).filter(onScreen)
-      const assistant = assistants[0]
+      const assistant = assistantAfter(user, assistants)
+      // Remember the reply once our own turn has been identified. A reply that
+      // arrives before that is not proof of our own answer.
+      if ((user || turn.userSeen) && assistant) turn.assistantSeen = true
       const scope = turnScope(assistant)
       const composer = findComposer()
-      const alert = shown('[role="alert"]').some(el => !turn.alerts.has(el))
-      const error = users.length > 1 ? "unexpected-extra-user-turn" :
-        assistants.length > 1 ? "ambiguous-assistant-turn" : alert ? "page-alert-check-chatgpt" : undefined
+      const restricted = serviceRestriction()
+      const error = restricted ? "service-restriction: " + restricted : undefined
       const before = turn.state
       finishAuto(turn, turn.observe({
         now, busy: streaming,
-        // A user turn and its answer always pair, so a virtualised user turn that
-        // scrolled out of the DOM must not block completion.
-        userAdded: Boolean(user) || (turn.userSeen && assistants.length === 1),
-        assistantAdded: assistants.length === 1,
+        // A pair of turns is one unit: a virtualised user turn that scrolled out
+        // of the DOM must not block a reply that is visibly finished.
+        userAdded: Boolean(user) || (turn.userSeen && Boolean(turn.assistantSeen)),
+        assistantAdded: Boolean(turn.assistantSeen),
         finishedControl: Boolean(scope && shown(FINISHED_SELECTOR, scope).length),
         ready: Boolean(composer && !normalize(readComposer(composer))), error
       }))
-      if (turn.state !== before) log("generation status", turn.state, turn.error || "")
+      if (turn.state !== before) {
+        log("generation status", turn.state, turn.error || "")
+        if (turn.state === "completed" || turn.state === "failed") void rememberTurn(turn)
+      }
     } catch {
       finishAuto(turn, {state:"failed",error:"completion-signal-unavailable"})
     }
+  }
+
+  /** Rebuilds the status of a turn that this script instance no longer holds. */
+  async function recoverStatus(stored) {
+    if (!stored.clicked) {
+      return {ok:false, state:"failed", error:"turn-not-submitted-check-chat", token: stored.token, submitted:false}
+    }
+    const user = shown('[data-message-author-role="user"]').find(el => signatureOf(el) === stored.prompt)
+    if (!user) {
+      return {ok:false, state:"failed", error:"turn-not-found-check-chat", token: stored.token, submitted:true}
+    }
+    const assistants = shown('[data-message-author-role="assistant"]')
+    const assistant = assistantAfter(user, assistants)
+    const scope = turnScope(assistant)
+    const composer = findComposer()
+    const finished = Boolean(scope && shown(FINISHED_SELECTOR, scope).length)
+    const ready = Boolean(composer && !normalize(readComposer(composer)))
+    const restricted = serviceRestriction()
+    let state = "generating"
+    let error
+    if (restricted) { state = "failed"; error = "service-restriction: " + restricted }
+    else if (assistant && finished && ready && !busy()) state = "completed"
+    else if (assistant && !busy() && !finished && Date.now() - (stored.clickedAt || 0) > 120000) {
+      state = "failed"; error = "completion-not-confirmed-check-chat"
+    }
+    log("recovered turn", String(stored.token).slice(0, 8), state, error || "")
+    if (state === "failed") void forgetTurn(stored.token)
+    return {ok:true, state, error, token: stored.token, submitted:true, recovered:true}
   }
 
   async function autoSubmit(payload) {
@@ -494,7 +681,7 @@ function signatureOf(el) {
     const turn = {token,runId:payload.runId,sessionId:payload.sessionId,questionId:payload.questionId,
       state:"waiting",clicked:false,prompt:normalize(text).slice(-160),promptText:text,signature:"",lostSince:null,
       routePath:normalizeRoute(location.pathname),tracker:createConversationTracker(location.pathname),
-      userId:"",userSeen:false,users:roleTurns("user"),
+      userId:"",userSeen:false,assistantSeen:false,users:roleTurns("user"),
       assistants:roleTurns("assistant"),alerts:new Set(shown('[role="alert"]'))}
     activeAuto = turn
     autoTurns.set(token, turn)
@@ -506,39 +693,61 @@ function signatureOf(el) {
         return snapshotAuto(turn)
       }
       // A composer update may land before React enables the Send control.
-      // Wait briefly for readiness, never click a disabled or ambiguous control.
-      const readyDeadline = Date.now() + 2500
-      let button = null
-      let reason = "send-control-not-found"
-      while (true) {
-        if (normalizeRoute(location.pathname) !== turn.routePath) { reason = "conversation-changed"; break }
-        if (busy()) { reason = "another-answer-is-in-progress"; break }
-        if (newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
-          reason = "conversation-turn-changed"; break
-        }
-        if (shown('[role="alert"]').some(el => !turn.alerts.has(el))) {
-          reason = "page-alert-check-chatgpt"; break
-        }
-        const liveComposer = findComposer()
-        if (!liveComposer || normalize(readComposer(liveComposer)) !== normalize(text)) {
-          reason = "composer-changed-check-chat"; break
-        }
+      // Wait for readiness, never click a disabled or ambiguous control.
+      const findSend = () => {
         const controls = shown(SEND_SELECTOR).filter(isSendControl)
         const enabled = controls.filter(el => !el.disabled && el.getAttribute("aria-disabled") !== "true")
-        if (enabled.length > 1) { reason = "ambiguous-send-control"; break }
-        if (enabled.length === 1) { button = enabled[0]; break }
-        reason = controls.length ? "send-control-disabled" : "send-control-not-found"
-        if (Date.now() >= readyDeadline) break
-        await sleep(100)
+        if (enabled.length === 1) return { button: enabled[0], reason: "" }
+        return { button: null, reason: enabled.length > 1 ? "ambiguous-send-control" :
+          controls.length ? "send-control-disabled" : "send-control-not-found" }
       }
-      if (!button) {
-        finishAuto(turn,{state:"failed",error:reason === "send-control-not-found" ? reason + " [" + describeComposerControls(composer) + "]" : reason})
+      const waitForSend = async (deadline) => {
+        let outcome = { button: null, reason: "send-control-not-found" }
+        while (Date.now() < deadline) {
+          if (busy()) return { button: null, reason: "another-answer-is-in-progress" }
+          if (newTurns("user",turn.users).length || newTurns("assistant",turn.assistants).length) {
+            return { button: null, reason: "conversation-turn-changed" }
+          }
+          const restricted = serviceRestriction()
+          if (restricted) return { button: null, reason: "service-restriction: " + restricted }
+          const liveComposer = findComposer()
+          if (!liveComposer || normalize(readComposer(liveComposer)) !== normalize(text)) {
+            return { button: null, reason: "composer-changed-check-chat" }
+          }
+          outcome = findSend()
+          if (outcome.button) return outcome
+          await sleep(100)
+        }
+        return outcome
+      }
+      let outcome = await waitForSend(Date.now() + 2500)
+      if (!outcome.button && outcome.reason !== "service-restriction") {
+        // A synthetic paste can land in the DOM without reaching the editor state
+        // that enables Send. Re-enter the text through the editor command.
+        log("re-syncing composer before send", key, outcome.reason)
+        resyncComposer(composer, text)
+        outcome = await waitForSend(Date.now() + 2500)
+      }
+      let sendByEnter = false
+      if (!outcome.button && !String(outcome.reason).startsWith("service-restriction") &&
+          outcome.reason !== "composer-changed-check-chat" && outcome.reason !== "conversation-turn-changed") {
+        // Last resort: a plain Enter in the editor submits the prompt. Mostly a
+        // newer layout hides the Send control until the editor has focus.
+        log("no send control, trying Enter", key, outcome.reason)
+        pressEnter(findComposer() || composer)
+        sendByEnter = await waitForNewUserTurn(turn, 2000)
+      }
+      if (!outcome.button && !sendByEnter) {
+        const detail = outcome.reason === "send-control-not-found" ? outcome.reason + " [" + describeComposerControls(composer) + "]" : outcome.reason
+        finishAuto(turn,{state:"failed",error:detail})
         return snapshotAuto(turn)
       }
-      // At most one click for this question in this tab, even if delivery is uncertain.
+      // At most one send attempt for this question in this tab, even if delivery is uncertain.
       sentQuestions.add(key)
       turn.clicked = true
-      log("send control clicked", key)
+      turn.clickedAt = Date.now()
+      log(sendByEnter ? "send by Enter" : "send control clicked", key)
+      void rememberTurn(turn)
       turn.observe = createCompletionGate(Date.now())
       turn.onClick = event => {
         if (event.isTrusted && event.target?.closest?.(STOP_SELECTOR)) {
@@ -549,7 +758,7 @@ function signatureOf(el) {
       turn.observer = new MutationObserver(() => observeAuto(turn))
       turn.observer.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:["data-testid","aria-label","aria-disabled","disabled","data-message-id","data-message-author-role"]})
       turn.timer = setInterval(() => observeAuto(turn),250)
-      button.click()
+      if (outcome.button) outcome.button.click()
       observeAuto(turn)
       return snapshotAuto(turn)
     } catch {
@@ -567,6 +776,9 @@ function signatureOf(el) {
         composer: Boolean(findComposer()),
         title: document.title,
         url: location.href,
+        turns: Array.from(autoTurns.values())
+          .slice(-5)
+          .map(t => String(t.token).slice(0, 8) + ":" + t.state + (t.error ? "(" + t.error + ")" : "")),
         diagnostics: logRing.slice(-20)
       })
       return
@@ -577,11 +789,20 @@ function signatureOf(el) {
       return true
     }
     if (message.type === "QF_AUTO_STATUS") {
-      const turn = autoTurns.get(message.payload?.token)
-      const fallback = turn ? null : turnIndex.get(String(message.payload?.sessionId || "") + ":" + String(message.payload?.questionId || ""))
-      const found = turn || fallback
-      sendResponse(found ? snapshotAuto(found) : {ok:false,error:"turn-not-found-check-chat"})
-      return
+      const payload = message.payload || {}
+      const key = String(payload.sessionId || "") + ":" + String(payload.questionId || "")
+      const found = autoTurns.get(payload.token) || turnIndex.get(key)
+      if (found) {
+        sendResponse(snapshotAuto(found))
+        return
+      }
+      // After an extension reload this script has no live turn. The stored record
+      // plus the visible page is enough to verify the submitted question.
+      recallTurn(payload.token, key)
+        .then((stored) => stored ? recoverStatus(stored) : {ok:false,error:"turn-not-found-check-chat"})
+        .then(sendResponse)
+        .catch(() => sendResponse({ok:false,error:"status-unavailable-check-chat"}))
+      return true
     }
     if (message.type === "QF_AUTO_RELEASE") {
       // Used only after an explicit user reset. A live turn is never released.
@@ -601,6 +822,7 @@ function signatureOf(el) {
       }
       turnIndex.delete(key)
       sentQuestions.delete(key)
+      void forgetTurn(p.token || (turn && turn.token) || "")
       log("released question lock", key)
       sendResponse({ok:true})
       return

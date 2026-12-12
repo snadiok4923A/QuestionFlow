@@ -35,6 +35,7 @@ import {
   submitAutomaticTurn,
   readAutomaticTurn,
   releaseAutomaticTurn,
+  onExtensionLost,
   type ExtensionInfo,
 } from '../lib/extension/bridge'
 
@@ -42,6 +43,36 @@ interface ParseState {
   busy: boolean
   fileName: string
   progress?: ParseProgress
+}
+
+/** Turns an extension error code into a step the user can take. */
+function automaticErrorText(raw: string): string {
+  const text = raw || 'no confirmation from the extension'
+  if (/Extension context invalidated|extension-reloaded|completion-unconfirmed-check-chat|extension-unavailable/i.test(text)) {
+    return 'the extension connection was lost. Reload the extension and this page, then check ChatGPT.'
+  }
+  if (/unknown-action/i.test(text)) {
+    return 'the loaded extension is out of date. Reload the unpacked extension folder, then reload this page.'
+  }
+  if (/auto-start-requires-user-click/i.test(text)) {
+    return 'press Auto Start again to approve this run.'
+  }
+  if (/conversation-changed/i.test(text)) {
+    return 'ChatGPT moved to another conversation, so no further question was sent.'
+  }
+  if (/question-already-submitted/i.test(text)) {
+    return 'this question was already sent. Check ChatGPT, then use Reset interrupted before sending it again.'
+  }
+  if (/send-control/i.test(text)) {
+    return 'the ChatGPT Send control was not usable. Send this prompt by hand, or retry after the page has loaded.'
+  }
+  if (/service-restriction/i.test(text)) {
+    return 'ChatGPT reported a service limit, so the queue stopped.'
+  }
+  if (/turn-not-found/i.test(text)) {
+    return 'the extension lost track of the turn. Check ChatGPT, then use Reset interrupted.'
+  }
+  return text
 }
 
 interface AppState {
@@ -971,7 +1002,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         continue
       }
       const result = await readAutomaticTurn({
-        runId: auto.runId, token: auto.token,
+        runId: auto.runId, token: auto.token, sessionId, questionId: question.id,
         ...(typeof auto.tabId === 'number' ? { tabId: auto.tabId } : {}),
       })
       console.info('[QF] queue: reconciling submitted question', question.id, result.state, result.error ?? '')
@@ -982,6 +1013,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       if (result.ok && (result.state === 'waiting' || result.state === 'generating')) {
         return 'The earlier answer is still generating in ChatGPT. Wait for it to finish, then press Auto Start again.'
+      }
+      if (result.error === 'turn-not-submitted-check-chat') {
+        // The recorded attempt never left the page, so a resend is safe.
+        console.info('[QF] queue: recorded attempt was never sent, question back to pending', question.id)
+        dispatch({ type: 'question:patch', sessionId, id: question.id,
+          patch: { status: 'pending', error: undefined, auto: undefined } })
+        continue
       }
       return `Question ${question.number ?? ''} may already be answered in ChatGPT (${result.error || 'no live turn'}). Check ChatGPT, then use Reset interrupted.`
     }
@@ -1017,8 +1055,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     void (async () => {
       let tabId: number | undefined
       let pendingId: string | undefined
+      let stage = 'start'
       try {
         // Reconcile before the first send so a finished answer is not resent.
+        stage = 'reconcile'
         const blocked = await reconcileAutomatic(run.sessionId)
         if (blocked) throw new Error(blocked)
         const open = currentSession()
@@ -1035,6 +1075,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             throw new Error('Question or instructions changed during the run. Start again after reviewing.')
           }
           pendingId = item.id
+          stage = 'prepare ' + item.id
           let token: string = crypto.randomUUID()
           const submittedAt = now()
           patchSession({activeQuestionId:item.id,filledQuestionId:undefined,autoPendingId:item.id},run.sessionId)
@@ -1051,6 +1092,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             // No submission occurred; a new explicit Auto Start may safely resume.
             break
           }
+          stage = 'submit ' + item.id
           let result = await submitAutomaticTurn({runId,token,sessionId:run.sessionId,questionId:item.id,prompt:item.prompt,tabId})
           if (result.ok && result.reattached && typeof result.token === 'string' && result.token) {
             console.info('[QF] queue: re-attached to the earlier turn for question', item.id)
@@ -1063,11 +1105,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
           patchSession({filledQuestionId:item.id},run.sessionId)
           dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,
             patch:{auto:{runId,token,tabId,submittedAt}}})
+          stage = 'await completion ' + item.id
           const deadline = Date.now() + 605000
           while (result.state === 'waiting' || result.state === 'generating') {
             if (Date.now() >= deadline) throw new Error('Answer completion timed out.')
             await sleep(1000)
-            result = await readAutomaticTurn({runId,token,tabId})
+            result = await readAutomaticTurn({runId,token,sessionId:run.sessionId,questionId:item.id,tabId})
             if (!result.ok || result.token !== token || result.tabId !== tabId) throw new Error(result.error || 'Completion not confirmed.')
           }
           if (result.state !== 'completed') throw new Error(result.error || 'Answer did not complete.')
@@ -1083,9 +1126,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           run.paused ? 'Paused before submitting; use Auto Start to continue.' : 'Automatic run ended.')
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
-        console.warn('[QF] queue: stopped', detail)
+        console.warn('[QF] queue: stopped at stage', stage, '-', detail)
         if (pendingId) dispatch({type:'question:patch',sessionId:run.sessionId,id:pendingId,patch:{status:'failed',error:detail}})
-        toast('error',`Automatic queue stopped: ${detail} Check ChatGPT before retrying.`)
+        toast('error',`Automatic queue stopped at ${stage}: ${automaticErrorText(detail)} Check ChatGPT before retrying.`)
       } finally {
         patchSession({running:false,autoMode:false,autoPendingId:undefined},run.sessionId)
         autoRun.current = null
@@ -1314,6 +1357,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const info = await fetchExtensionStatus()
     dispatch({ type: 'extension', info })
   }, [dispatch])
+
+  // A reloaded extension invalidates the page bridge. Report it at once instead
+  // of waiting for a request timeout and blaming the current question.
+  useEffect(() => onExtensionLost(() => {
+    dispatch({
+      type: 'extension',
+      info: { connection: 'missing', chatGptOpen: false, chatGptReady: false, detail: 'extension-reloaded' },
+    })
+  }), [dispatch])
 
   useEffect(() => {
     if (!state.ready) return

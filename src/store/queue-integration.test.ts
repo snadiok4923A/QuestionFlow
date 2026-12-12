@@ -21,6 +21,7 @@ vi.mock('../lib/extension/bridge', () => ({
   submitAutomaticTurn: vi.fn(),
   readAutomaticTurn: vi.fn(),
   releaseAutomaticTurn: vi.fn(async () => ({ ok: true })),
+  onExtensionLost: vi.fn(() => () => undefined),
 }))
 
 let app: AppContextValue
@@ -208,6 +209,42 @@ describe('automatic queue with a mocked extension', () => {
     expect(app.session?.running).toBe(false)
   })
 
+  it('runs five questions in order and sends each status read with its own ids', async () => {
+    await mount(['pending', 'pending', 'pending', 'pending', 'pending'])
+    await connected()
+    let reads = 0
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    // Each answer needs several polls, so the queue must keep using the same token.
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: ++reads % 2 === 0 ? 'completed' : 'generating', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')), 25000)
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId))
+      .toEqual(['q1', 'q2', 'q3', 'q4', 'q5'])
+    expect(vi.mocked(readAutomaticTurn).mock.calls.every(([payload]) =>
+      payload.sessionId === 'session-test' && Boolean(payload.questionId))).toBe(true)
+    expect(app.session?.running).toBe(false)
+  }, 30000)
+
+  it('does not resend a question whose recorded attempt never left the page', async () => {
+    const saved = fixture(['failed', 'pending'])
+    saved.questions[0].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    // Only the reload reconcile sees the unsent record; later polls complete.
+    vi.mocked(readAutomaticTurn).mockResolvedValueOnce({
+      ok: false, state: 'failed', error: 'turn-not-submitted-check-chat', submitted: false,
+    })
+    acceptAndComplete()
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1', 'q2'])
+  })
+
   it('marks a previously submitted question completed instead of resending it', async () => {
     const saved = fixture(['failed', 'pending'])
     saved.questions[0].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
@@ -270,7 +307,7 @@ describe('automatic queue with a mocked extension', () => {
     await act(async () => { app.startAutoQueue() })
     await waitFor(() => Boolean(app.session?.questions[1].status === 'completed'))
     expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1', 'q2'])
-  })
+  }, 20000)
 })
 
 describe('interrupted question recovery', () => {

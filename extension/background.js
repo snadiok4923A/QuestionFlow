@@ -173,16 +173,35 @@ async function autoRequest(type, payload, sender) {
     return {ok:false,error:"invalid-site-origin"}
   }
   const tabs = await api.tabs.query({url:CHATGPT_PATTERNS})
-  const chat = typeof payload.tabId === "number" ? tabs.find(t => t.id === payload.tabId) :
-    tabs.length === 1 ? tabs[0] : null
+  let chat = typeof payload.tabId === "number" ? tabs.find(t => t.id === payload.tabId) :
+    type === "QF_AUTO_SUBMIT" && tabs.length === 1 ? tabs[0] : null
+  // A status poll may follow a tab that ChatGPT itself replaced (open in new
+  // tab). Fall back to the only ChatGPT tab instead of losing the live answer.
+  if (!chat && type !== "QF_AUTO_SUBMIT" && tabs.length === 1) chat = tabs[0]
   if (!chat || typeof chat.id !== "number") return {ok:false,error:"open-exactly-one-chatgpt-tab-or-restore-original"}
   if (type === "QF_AUTO_SUBMIT" && !(await ensureChatScript(chat))) return {ok:false,error:"chatgpt-unreachable"}
-  try {
-    const result = await api.tabs.sendMessage(chat.id,{type,payload})
-    return result ? {...result,tabId:chat.id} : {ok:false,error:"no-confirmation-check-chat"}
-  } catch {
-    return {ok:false,error:"chatgpt-unreachable-check-chat"}
+  const ask = async () => {
+    try {
+      const result = await api.tabs.sendMessage(chat.id,{type,payload})
+      return result ? {...result,tabId:chat.id,extensionVersion:version()} : {ok:false,error:"no-confirmation-check-chat"}
+    } catch (error) {
+      return {ok:false,error:transportError(error)}
+    }
   }
+  const first = await ask()
+  // A status poll repairs a content script that an extension reload orphaned,
+  // then asks again. Its stored turn record restores the answer check.
+  if (first.ok || type !== "QF_AUTO_STATUS") return first
+  if (!(await ensureChatScript(chat))) return first
+  return ask()
+}
+
+/** Turns a transport failure into a code the website can explain. */
+function transportError(error) {
+  const text = String((error && error.message) || error || "")
+  if (/extension context invalidated/i.test(text)) return "extension-reloaded-check-chat"
+  if (/receiving end does not exist|could not establish connection/i.test(text)) return "chatgpt-script-missing-check-chat"
+  return "chatgpt-unreachable-check-chat"
 }
 
 async function sendCommand(command) {

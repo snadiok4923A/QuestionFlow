@@ -84,6 +84,22 @@ function bindListener() {
   if ((document.documentElement.dataset.questionflowExtension === 'ready' && document.documentElement.dataset.questionflowProtocol === '2')) installed = true
 }
 
+/**
+ * Called once when the content script loses its extension context, for example
+ * after an extension reload. The page must reload before it can send again.
+ */
+export function onExtensionLost(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => undefined
+  const handler = (event: MessageEvent) => {
+    if (event.source !== window || event.origin !== window.location.origin) return
+    const data = event.data as { source?: string } | null
+    if (data?.source !== 'questionflow:extension-lost') return
+    listener()
+  }
+  window.addEventListener('message', handler)
+  return () => window.removeEventListener('message', handler)
+}
+
 bindListener()
 
 function request<T>(action: string, payload?: unknown, timeoutMs = STATUS_TIMEOUT_MS): Promise<T | null> {
@@ -175,8 +191,12 @@ export interface AutoTurnResult {
   error?: string
   token?: string
   tabId?: number
+  extensionVersion?: string
+  submitted?: boolean
   /** True when the extension resumed a turn that was already running. */
   reattached?: boolean
+  /** True when a stored record was verified against the page after a reload. */
+  recovered?: boolean
 }
 export interface AutoTurnRequest {
   runId: string
@@ -190,7 +210,7 @@ export async function submitAutomaticTurn(payload: AutoTurnRequest): Promise<Aut
   return await request<AutoTurnResult>('auto-submit', payload, 8000) ??
     {ok:false,error:'submission-unconfirmed-check-chat'}
 }
-export async function readAutomaticTurn(payload: {runId:string;token:string;tabId?:number}): Promise<AutoTurnResult> {
+export async function readAutomaticTurn(payload: {runId:string;token:string;sessionId:string;questionId:string;tabId?:number}): Promise<AutoTurnResult> {
   return await request<AutoTurnResult>('auto-status', payload, 5000) ??
     {ok:false,error:'completion-unconfirmed-check-chat'}
 }
