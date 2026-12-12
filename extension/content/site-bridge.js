@@ -110,6 +110,9 @@
         }
         return await api.runtime.sendMessage({type:data.action === "auto-submit" ? "QF_AUTO_SUBMIT" : "QF_AUTO_STATUS",payload:data.payload})
       }
+      if (data.action === "auto-release") {
+        return await api.runtime.sendMessage({ type: "QF_AUTO_RELEASE", payload: data.payload })
+      }
       if (data.action === "focus") {
         return await api.runtime.sendMessage({ type: "QF_FOCUS" })
       }

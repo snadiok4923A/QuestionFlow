@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppProvider, useApp, type AppContextValue } from './AppStore'
 import { DEFAULT_INSTRUCTIONS, type Session, type QuestionStatus } from '../types'
-import { fillWithExtension, submitAutomaticTurn, readAutomaticTurn } from '../lib/extension/bridge'
+import { fillWithExtension, submitAutomaticTurn, readAutomaticTurn, releaseAutomaticTurn } from '../lib/extension/bridge'
 import { loadSessions } from '../lib/db'
 
 vi.mock('../lib/document/parse', () => ({ parseFile: vi.fn(), textToPages: vi.fn() }))
@@ -20,6 +20,7 @@ vi.mock('../lib/extension/bridge', () => ({
   postSiteState: vi.fn(),
   submitAutomaticTurn: vi.fn(),
   readAutomaticTurn: vi.fn(),
+  releaseAutomaticTurn: vi.fn(async () => ({ ok: true })),
 }))
 
 let app: AppContextValue
@@ -195,6 +196,59 @@ describe('automatic queue with a mocked extension', () => {
     await waitFor(() => Boolean(app.session?.questions[0].status === 'failed' && !app.session?.running))
     expect(app.session?.questions.map((q) => q.status)).toEqual(['failed', 'pending'])
     expect(vi.mocked(submitAutomaticTurn)).toHaveBeenCalledTimes(1)
+  })
+
+  it('runs three questions in a row with no manual step', async () => {
+    await mount(['pending', 'pending', 'pending'])
+    await connected()
+    acceptAndComplete()
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')), 15000)
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q1', 'q2', 'q3'])
+    expect(app.session?.running).toBe(false)
+  })
+
+  it('marks a previously submitted question completed instead of resending it', async () => {
+    const saved = fixture(['failed', 'pending'])
+    saved.questions[0].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(readAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'completed', token: payload.token, tabId: 1,
+    }))
+    vi.mocked(submitAutomaticTurn).mockImplementation(async (payload) => ({
+      ok: true, state: 'waiting', token: payload.token, tabId: 1,
+    }))
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions.every((q) => q.status === 'completed')))
+    expect(vi.mocked(submitAutomaticTurn).mock.calls.map(([payload]) => payload.questionId)).toEqual(['q2'])
+  })
+
+  it('stops without resending when a submitted question has no live turn', async () => {
+    const saved = fixture(['failed', 'pending'])
+    saved.questions[0].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await connected()
+    vi.mocked(readAutomaticTurn).mockResolvedValue({ ok: false, state: 'failed', error: 'turn-not-found-check-chat' })
+    await act(async () => { app.startAutoQueue() })
+    await waitFor(() => Boolean(app.session?.questions[0].status === 'failed' && !app.session?.running))
+    expect(vi.mocked(submitAutomaticTurn)).not.toHaveBeenCalled()
+    expect(app.session?.questions[0].auto?.token).toBe('token-old')
+  })
+
+  it('releases the extension guard on an explicit reset so the queue can run again', async () => {
+    const saved = fixture(['failed', 'pending'])
+    saved.questions[0].auto = { runId: 'run-old', token: 'token-old', tabId: 1, submittedAt: '' }
+    await mountSaved([saved])
+    await act(async () => { app.selectSession(saved.id) })
+    await act(async () => { await app.resetInterruptedQuestions() })
+    expect(vi.mocked(releaseAutomaticTurn)).toHaveBeenCalledWith(
+      expect.objectContaining({ token: 'token-old', questionId: 'q1' }),
+    )
+    expect(app.session?.questions[0].status).toBe('pending')
+    expect(app.session?.questions[0].auto).toBeUndefined()
   })
 
   it('pauses after the current answer and resumes on Auto Start', async () => {

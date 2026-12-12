@@ -174,7 +174,7 @@ async function autoRequest(type, payload, sender) {
   }
   const tabs = await api.tabs.query({url:CHATGPT_PATTERNS})
   const chat = typeof payload.tabId === "number" ? tabs.find(t => t.id === payload.tabId) :
-    type === "QF_AUTO_SUBMIT" && tabs.length === 1 ? tabs[0] : null
+    tabs.length === 1 ? tabs[0] : null
   if (!chat || typeof chat.id !== "number") return {ok:false,error:"open-exactly-one-chatgpt-tab-or-restore-original"}
   if (type === "QF_AUTO_SUBMIT" && !(await ensureChatScript(chat))) return {ok:false,error:"chatgpt-unreachable"}
   try {
@@ -243,6 +243,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true
     case "QF_AUTO_SUBMIT":
     case "QF_AUTO_STATUS":
+    case "QF_AUTO_RELEASE":
       respond(autoRequest(message.type,message.payload || {},sender))
       return true
     case "QF_FILL":

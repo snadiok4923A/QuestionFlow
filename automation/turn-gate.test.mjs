@@ -11,7 +11,12 @@ const observe = (g,now,patch={}) => g({...good,now,...patch}).state
 
 let g = gate(0)
 assert.equal(observe(g,100),'waiting','an idle composer alone is not completion')
-assert.equal(observe(g,15000),'failed','generation start required')
+assert.equal(observe(g,4000),'waiting','a finished turn still needs its settle window')
+assert.equal(observe(g,6000),'completed','a turn that finished before the first poll is completion')
+
+g = gate(0)
+assert.equal(observe(g,100,{assistantAdded:false}),'waiting')
+assert.equal(observe(g,20000,{assistantAdded:false}),'failed','generation start required when no answer appears')
 
 g = gate(0)
 assert.equal(observe(g,100,{busy:true}),'generating')

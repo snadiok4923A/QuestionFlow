@@ -175,6 +175,8 @@ export interface AutoTurnResult {
   error?: string
   token?: string
   tabId?: number
+  /** True when the extension resumed a turn that was already running. */
+  reattached?: boolean
 }
 export interface AutoTurnRequest {
   runId: string
@@ -188,7 +190,21 @@ export async function submitAutomaticTurn(payload: AutoTurnRequest): Promise<Aut
   return await request<AutoTurnResult>('auto-submit', payload, 8000) ??
     {ok:false,error:'submission-unconfirmed-check-chat'}
 }
-export async function readAutomaticTurn(payload: {runId:string;token:string;tabId:number}): Promise<AutoTurnResult> {
+export async function readAutomaticTurn(payload: {runId:string;token:string;tabId?:number}): Promise<AutoTurnResult> {
   return await request<AutoTurnResult>('auto-status', payload, 5000) ??
     {ok:false,error:'completion-unconfirmed-check-chat'}
+}
+/**
+ * Clears the extension's own duplicate guard for one question. The website calls
+ * this only after an explicit user reset or retry. A live turn is never released.
+ */
+export async function releaseAutomaticTurn(payload: {
+  runId: string
+  token: string
+  sessionId: string
+  questionId: string
+  tabId?: number
+}): Promise<AutoTurnResult> {
+  return await request<AutoTurnResult>('auto-release', payload, 5000) ??
+    {ok: false, error: 'release-unconfirmed-check-chat'}
 }

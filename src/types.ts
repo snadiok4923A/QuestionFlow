@@ -59,6 +59,15 @@ export interface ExtractedQuestion {
   answerRemoved?: boolean
 }
 
+/** Metadata for a question that was handed to the extension. It proves whether a
+ *  submission was ever attempted, so a reconcile never resends it blind. */
+export interface AutoTracking {
+  runId: string
+  token: string
+  tabId?: number
+  submittedAt: string
+}
+
 export interface Question {
   id: string
   text: string
@@ -78,6 +87,7 @@ export interface Question {
   edited?: boolean
   answeredAt?: string
   updatedAt?: string
+  auto?: AutoTracking
 }
 
 export type AnswerLength = 'short' | 'medium' | 'detailed'

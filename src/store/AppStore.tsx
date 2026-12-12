@@ -34,6 +34,7 @@ import {
   postSiteState,
   submitAutomaticTurn,
   readAutomaticTurn,
+  releaseAutomaticTurn,
   type ExtensionInfo,
 } from '../lib/extension/bridge'
 
@@ -271,7 +272,7 @@ export interface AppContextValue {
   nextQuestion: () => void
   previousQuestion: () => void
   resetStatuses: (clearAnswers: boolean) => void
-  resetInterruptedQuestions: () => void
+  resetInterruptedQuestions: () => Promise<void>
   isRunning: () => boolean
 }
 
@@ -328,10 +329,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         running: false,
         autoMode: false,
         autoPendingId: undefined,
-        questions: session.questions.map((q) =>
-          q.id === session.autoPendingId ? { ...q, status: 'failed' as QuestionStatus, error: 'Automatic turn interrupted by reload; check ChatGPT before retrying.' } :
-          q.status === 'processing' ? { ...q, status: 'pending' as QuestionStatus } : q,
-        ),
+        // A tracked turn is kept open so Auto Start can reconcile it. A legacy turn
+        // without tracking stays failed, because a resend could duplicate an answer.
+        questions: session.questions.map((q) => {
+          if (q.status !== 'processing' && q.id !== session.autoPendingId) return q
+          if (q.auto?.token) return { ...q, error: 'Turn interrupted by a page reload. It will be reconciled on Auto Start.' }
+          if (q.id === session.autoPendingId) return { ...q, status: 'failed' as QuestionStatus, error: 'Automatic turn interrupted by reload; check ChatGPT before retrying.' }
+          return { ...q, status: 'pending' as QuestionStatus }
+        }),
       }))
       if (cancelled) return
       // Start on a blank workspace. Saved documents remain accessible in History.
@@ -945,6 +950,44 @@ export function AppProvider({ children }: { children: ReactNode }) {
     void sendQuestion(targetId, { force: true })
   }, [currentSession, sendQuestion, toast])
 
+  /**
+   * Reconciles questions left open by an earlier run. Tracking metadata decides:
+   * a question with a token may already be answered, so it is never resent blind.
+   * Returns null when the queue may continue, or a message that stops the run.
+   */
+  const reconcileAutomatic = useCallback(async (sessionId: string): Promise<string | null> => {
+    const current = mirror.current.sessions.find((s) => s.id === sessionId)
+    if (!current) return 'The session is no longer open.'
+    const open = current.questions.filter(
+      (q) => q.selected && ['failed', 'processing', 'paused'].includes(q.status),
+    )
+    for (const question of open) {
+      const auto = question.auto
+      if (!auto?.token) {
+        // No submission was ever recorded, so this question is safe to queue again.
+        console.info('[QF] queue: no submission record, question back to pending', question.id)
+        dispatch({ type: 'question:patch', sessionId, id: question.id,
+          patch: { status: 'pending', error: undefined } })
+        continue
+      }
+      const result = await readAutomaticTurn({
+        runId: auto.runId, token: auto.token,
+        ...(typeof auto.tabId === 'number' ? { tabId: auto.tabId } : {}),
+      })
+      console.info('[QF] queue: reconciling submitted question', question.id, result.state, result.error ?? '')
+      if (result.ok && result.state === 'completed') {
+        dispatch({ type: 'question:patch', sessionId, id: question.id,
+          patch: { status: 'completed', answeredAt: now(), error: undefined, auto: undefined } })
+        continue
+      }
+      if (result.ok && (result.state === 'waiting' || result.state === 'generating')) {
+        return 'The earlier answer is still generating in ChatGPT. Wait for it to finish, then press Auto Start again.'
+      }
+      return `Question ${question.number ?? ''} may already be answered in ChatGPT (${result.error || 'no live turn'}). Check ChatGPT, then use Reset interrupted.`
+    }
+    return null
+  }, [dispatch])
+
   // One explicit Auto Start approves the selected prompts as they exist now.
   // No reply text is fetched: only the extension's turn status is used.
   const startAutoQueue = useCallback(() => {
@@ -961,17 +1004,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (current.running || fillInFlight.current) return
     const selected = selectedQuestions(current.questions).filter(q => !['completed','skipped'].includes(q.status))
     if (!selected.length) { toast('info','No pending questions.'); return }
-    if (selected.some(q => q.status !== 'pending')) {
-      toast('error','Review interrupted questions in ChatGPT, then use Reset interrupted before Auto Start.')
-      return
-    }
     if (mirror.current.extension.connection !== 'connected') {
       toast('error','Reload the updated QuestionFlow extension and website first.')
       return
     }
     const run = {sessionId:current.id,paused:false,stopped:false}
     const runId = crypto.randomUUID()
-    const planned = selected.map(q => ({id:q.id,prompt:buildQuestionPrompt(q,current.instructions)}))
     const sleep = (ms:number) => new Promise<void>(resolve => window.setTimeout(resolve,ms))
     autoRun.current = run
     fillInFlight.current = true
@@ -980,6 +1018,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       let tabId: number | undefined
       let pendingId: string | undefined
       try {
+        // Reconcile before the first send so a finished answer is not resent.
+        const blocked = await reconcileAutomatic(run.sessionId)
+        if (blocked) throw new Error(blocked)
+        const open = currentSession()
+        const planned = (open ? selectedQuestions(open.questions) : [])
+          .filter(q => !['completed','skipped'].includes(q.status))
+          .map(q => ({id:q.id,prompt:buildQuestionPrompt(q,open ? open.instructions : current.instructions)}))
+        if (!planned.length) { toast('info','No pending questions.'); return }
         for (const item of planned) {
           while (run.paused && !run.stopped && currentSession()?.id === run.sessionId) await sleep(250)
           if (run.stopped || currentSession()?.id !== run.sessionId) break
@@ -989,9 +1035,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
             throw new Error('Question or instructions changed during the run. Start again after reviewing.')
           }
           pendingId = item.id
-          const token = crypto.randomUUID()
+          let token: string = crypto.randomUUID()
+          const submittedAt = now()
           patchSession({activeQuestionId:item.id,filledQuestionId:undefined,autoPendingId:item.id},run.sessionId)
-          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,patch:{status:'processing',error:undefined}})
+          // The tracking record is stored before the external call, so a crash or a
+          // timeout can never make this question look unreported.
+          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,
+            patch:{status:'processing',error:undefined,auto:{runId,token,submittedAt}}})
           // Persist before the external side effect. If persistence fails, do not send.
           await saveSessions(mirror.current.sessions)
           if (run.stopped || run.paused || currentSession()?.id !== run.sessionId) {
@@ -1002,10 +1052,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
             break
           }
           let result = await submitAutomaticTurn({runId,token,sessionId:run.sessionId,questionId:item.id,prompt:item.prompt,tabId})
+          if (result.ok && result.reattached && typeof result.token === 'string' && result.token) {
+            console.info('[QF] queue: re-attached to the earlier turn for question', item.id)
+            token = result.token
+          }
           if (!result.ok || result.token !== token || typeof result.tabId !== 'number' ||
               (tabId !== undefined && tabId !== result.tabId)) throw new Error(result.error || 'Submission not confirmed.')
           tabId = result.tabId
+          console.info('[QF] queue: submission acknowledged', item.id, result.state)
           patchSession({filledQuestionId:item.id},run.sessionId)
+          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,
+            patch:{auto:{runId,token,tabId,submittedAt}}})
           const deadline = Date.now() + 605000
           while (result.state === 'waiting' || result.state === 'generating') {
             if (Date.now() >= deadline) throw new Error('Answer completion timed out.')
@@ -1014,7 +1071,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
             if (!result.ok || result.token !== token || result.tabId !== tabId) throw new Error(result.error || 'Completion not confirmed.')
           }
           if (result.state !== 'completed') throw new Error(result.error || 'Answer did not complete.')
-          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,patch:{status:'completed',answeredAt:now(),error:undefined}})
+          console.info('[QF] queue: answer completed, advancing', item.id)
+          dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,
+            patch:{status:'completed',answeredAt:now(),error:undefined,auto:undefined}})
           patchSession({autoPendingId:undefined},run.sessionId)
           pendingId = undefined
           await saveSessions(mirror.current.sessions)
@@ -1024,6 +1083,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           run.paused ? 'Paused before submitting; use Auto Start to continue.' : 'Automatic run ended.')
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
+        console.warn('[QF] queue: stopped', detail)
         if (pendingId) dispatch({type:'question:patch',sessionId:run.sessionId,id:pendingId,patch:{status:'failed',error:detail}})
         toast('error',`Automatic queue stopped: ${detail} Check ChatGPT before retrying.`)
       } finally {
@@ -1116,16 +1176,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     (id: string) => {
       const current = currentSession()
       if (!current || fillInFlight.current) return
+      const previous = current.questions.find((q) => q.id === id)?.auto
       dispatch({
         type: 'question:patch',
         sessionId: current.id,
         id,
-        patch: { status: 'pending', error: undefined, answer: '' },
+        patch: { status: 'pending', error: undefined, answer: '', auto: undefined },
       })
       patchSession({ activeQuestionId: id })
-      void sendQuestion(id, { force: true })
+      void (async () => {
+        // The user asked for this retry, so the duplicate guard may be cleared.
+        if (previous?.token) {
+          const released = await releaseAutomaticTurn({
+            runId: previous.runId, token: previous.token, sessionId: current.id, questionId: id,
+            ...(typeof previous.tabId === 'number' ? { tabId: previous.tabId } : {}),
+          })
+          if (!released.ok) {
+            toast('error', 'ChatGPT is still working on this question. Wait for the answer, then retry.')
+            return
+          }
+        }
+        void sendQuestion(id, { force: true })
+      })()
     },
-    [currentSession, dispatch, patchSession, sendQuestion],
+    [currentSession, dispatch, patchSession, sendQuestion, toast],
   )
 
   const restartQueue = useCallback(() => {
@@ -1137,14 +1211,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
       type: 'session:patch',
       id: current.id,
       patch: {
-        questions: current.questions.map((q) => ({
-          ...q,
-          answer: '',
-          status: 'pending',
-          error: undefined,
-          answeredAt: undefined,
-        })),
-        activeQuestionId: first,
+                  questions: current.questions.map((q) => ({
+            ...q,
+            answer: '',
+            status: 'pending' as QuestionStatus,
+            error: undefined,
+            answeredAt: undefined,
+            auto: undefined,
+          })),
+          activeQuestionId: first,
         filledQuestionId: undefined,
         running: false,
       },
@@ -1181,8 +1256,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         patch: {
           questions: current.questions.map((q) => ({
             ...q,
-            status: 'pending',
+            status: 'pending' as QuestionStatus,
             error: undefined,
+            auto: undefined,
             ...(clearAnswers ? { answer: '', answeredAt: undefined } : {}),
           })),
           activeQuestionId: current.questions[0]?.id,
@@ -1196,18 +1272,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // Called only after explicit confirmation that these questions were not answered.
   // Do not resend here or change completed/skipped questions or stored notes.
-  const resetInterruptedQuestions = useCallback(() => {
+    const resetInterruptedQuestions = useCallback(async () => {
     const current = currentSession()
     if (!current || current.running || fillInFlight.current || autoRun.current) {
       toast('error', 'Stop the queue before resetting interrupted questions.')
       return
     }
     const interrupted = current.questions.filter(q =>
-      q.selected && ['failed', 'paused', 'processing'].includes(q.status))
+      q.selected && ['failed', 'paused', 'processing'].includes(q.status)
+    )
     if (!interrupted.length) return
+    // Clear the extension's duplicate guard, or the reset could never resubmit.
+    for (const question of interrupted) {
+      if (!question.auto?.token) continue
+      const released = await releaseAutomaticTurn({
+        runId: question.auto.runId, token: question.auto.token, sessionId: current.id,
+        questionId: question.id,
+        ...(typeof question.auto.tabId === 'number' ? { tabId: question.auto.tabId } : {}),
+      })
+      if (!released.ok) {
+        toast('error', 'ChatGPT is still answering one of these questions. Wait, then reset again.')
+        return
+      }
+    }
     const ids = new Set(interrupted.map(q => q.id))
     const questions = current.questions.map(q => ids.has(q.id)
-      ? { ...q, status: 'pending' as QuestionStatus, error: undefined, answeredAt: undefined }
+      ? { ...q, status: 'pending' as QuestionStatus, error: undefined, answeredAt: undefined, auto: undefined }
       : q)
     patchSession({
       questions,

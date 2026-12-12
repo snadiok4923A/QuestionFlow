@@ -184,5 +184,100 @@ function finishTurn(world, assistantId) {
   assert.equal(state.state, 'generating', 'missing finished controls must not complete the turn')
 }
 
-console.log('PASS: mocked ChatGPT fixtures — initialization, late address, switch, completion, duplicate, progression, interruption')
+// 8. ChatGPT re-assigns the message id after the server acknowledgement.
+//    That is a re-key, not a switch.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  await submit(world, { runId: 'run-rekey', token: 'r1', sessionId: 's6', questionId: 'q1', prompt: 'Question one' })
+  await sendTurn(world, { userId: 'ru1', url: 'https://chatgpt.com/c/rekey-1' })
+  await sleep(300)
+  world.window.document
+    .querySelector('[data-message-author-role="user"]')
+    .setAttribute('data-message-id', 'ru1-server')
+  await sleep(400)
+  assert.equal(
+    (await world.call({ type: 'QF_AUTO_STATUS', payload: { token: 'r1' } })).state,
+    'generating',
+    'a re-keyed message must not look like a switch',
+  )
+  finishTurn(world, 'ra1')
+  const done = await waitState(world, 'r1', 'completed')
+  assert.equal(done.error, undefined)
+}
+
+// 9. The virtualised message list unmounts the sent turn while the answer streams.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  await submit(world, { runId: 'run-scroll', token: 'v1', sessionId: 's7', questionId: 'q1', prompt: 'Question one' })
+  await sendTurn(world, { userId: 'vu1', url: 'https://chatgpt.com/c/scroll-1' })
+  await sleep(300)
+  world.window.document.querySelector('[data-message-author-role="user"]').parentElement.remove()
+  finishTurn(world, 'va1')
+  const done = await waitState(world, 'v1', 'completed')
+  assert.equal(done.error, undefined, 'a virtualised user turn must not break completion')
+}
+
+// 10. Three consecutive questions complete with no manual step.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  for (const index of [1, 2, 3]) {
+    const accepted = await submit(world, {
+      runId: 'run-three', token: 't3-' + index, sessionId: 's8', questionId: 'q' + index, prompt: 'Question ' + index,
+    })
+    assert.equal(accepted.ok, true, 'question ' + index + ' is accepted')
+    await sendTurn(world, { userId: 'u3-' + index, url: index === 1 ? 'https://chatgpt.com/c/three-1' : undefined })
+    await sleep(200)
+    finishTurn(world, 'a3-' + index)
+    await waitState(world, 't3-' + index, 'completed')
+  }
+}
+
+// 11. A repeated request for the same live question resumes that turn.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  await submit(world, { runId: 'run-reattach', token: 'x1', sessionId: 's9', questionId: 'q1', prompt: 'Question' })
+  await sendTurn(world, { userId: 'xu1', url: 'https://chatgpt.com/c/reattach-1' })
+  await sleep(300)
+  const again = await submit(world, { runId: 'run-reattach', token: 'x2', sessionId: 's9', questionId: 'q1', prompt: 'Question' })
+  assert.equal(again.ok, true, 'a repeated request must re-attach, not fail')
+  assert.equal(again.reattached, true)
+  assert.equal(again.token, 'x1')
+  finishTurn(world, 'xa1')
+  await waitState(world, 'x1', 'completed')
+}
+
+// 12. Duplicate protection can be cleared only by an explicit reset.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  await submit(world, { runId: 'run-release', token: 'd1', sessionId: 's10', questionId: 'q1', prompt: 'Question' })
+  await sendTurn(world, { userId: 'du1', url: 'https://chatgpt.com/c/done-1' })
+  await sleep(200)
+  finishTurn(world, 'da1')
+  await waitState(world, 'd1', 'completed')
+  const blocked = await submit(world, { runId: 'run-release', token: 'd2', sessionId: 's10', questionId: 'q1', prompt: 'Question' })
+  assert.equal(blocked.error, 'question-already-submitted-check-chat')
+  const released = await world.call({ type: 'QF_AUTO_RELEASE', payload: { sessionId: 's10', questionId: 'q1' } })
+  assert.equal(released.ok, true)
+  const retried = await submit(world, { runId: 'run-release', token: 'd3', sessionId: 's10', questionId: 'q1', prompt: 'Question' })
+  assert.equal(retried.ok, true, 'a confirmed reset may submit the question again')
+}
+
+// 13. A question that never left the page is not locked by the duplicate guard.
+{
+  const world = makeWorld('https://chatgpt.com/')
+  world.window.document.querySelector('[data-testid="send-button"]').remove()
+  const failed = await submit(world, { runId: 'run-nosend', token: 'n1', sessionId: 's11', questionId: 'q1', prompt: 'Question' })
+  assert.equal(failed.state, 'failed')
+  assert.match(String(failed.error), /send-control-not-found/)
+  assert.equal(world.composer().textContent, '', 'the insertion is taken back so a retry can start clean')
+  const button = world.window.document.createElement('button')
+  button.setAttribute('data-testid', 'send-button')
+  button.setAttribute('aria-label', 'Send prompt')
+  button.textContent = 'Send'
+  world.window.document.body.appendChild(button)
+  const retried = await submit(world, { runId: 'run-nosend', token: 'n2', sessionId: 's11', questionId: 'q1', prompt: 'Question' })
+  assert.equal(retried.ok, true, 'a question that was never sent may be retried')
+}
+
+console.log('PASS: mocked ChatGPT fixtures — initialization, late address, switch, completion, duplicate, progression, interruption, re-key, virtualisation, three questions, re-attach, release')
 process.exit(0)
