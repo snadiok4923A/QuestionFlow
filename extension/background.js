@@ -63,12 +63,12 @@ async function ensureSiteScript(tab) {
   if (!tab || typeof tab.id !== "number") return false
   try {
     const pong = await api.tabs.sendMessage(tab.id, { type: "QF_SITE_PING" })
-    if (pong?.ok) return true
+    if (pong?.ok && pong.protocol === 2) return true
   } catch {}
   try {
     await api.scripting.executeScript({ target: { tabId: tab.id }, files: [SITE_SCRIPT] })
     const pong = await api.tabs.sendMessage(tab.id, { type: "QF_SITE_PING" })
-    return Boolean(pong?.ok)
+    return Boolean(pong?.ok && pong.protocol === 2)
   } catch {
     return false
   }
