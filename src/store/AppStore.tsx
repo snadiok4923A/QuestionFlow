@@ -1172,10 +1172,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // has not created a turn while it reports a missing composer.
     const submitWhenReady = async (payload: Parameters<typeof submitAutomaticTurn>[0]) => {
       let attempt = await submitAutomaticTurn(payload)
-      for (let retry = 0; retry < 2 && !attempt.ok &&
-          /composer-not-found|composer-not-ready/i.test(attempt.error || ''); retry++) {
-        console.info('[QF] queue: ChatGPT composer is not ready, waiting for the page', payload.questionId)
+      for (let retry = 0; retry < 5 && !attempt.ok &&
+          /^(composer-not-found|composer-not-ready)$/.test(attempt.error || ''); retry++) {
+        console.info('[QF] queue: ChatGPT composer is not ready, waiting for the page', payload.questionId, retry + 1)
         await sleep(2000)
+        while (run.paused && !run.stopped && currentSession()?.id === run.sessionId) await sleep(250)
+        // A readiness failure is known to be before any submission. Do not
+        // retry if the user stopped the run, switched sessions or edited it.
+        if (run.stopped || currentSession()?.id !== run.sessionId) return attempt
+        const current = currentSession()
+        const question = current?.questions.find(q => q.id === payload.questionId)
+        if (!current || !question?.selected || question.status !== 'processing' ||
+            buildQuestionPrompt(question, current.instructions) !== payload.prompt) return attempt
         attempt = await submitAutomaticTurn(payload)
       }
       return attempt
