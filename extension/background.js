@@ -53,7 +53,8 @@ async function ensureChatScript(tab) {
   }
   try {
     await api.scripting.executeScript({ target: { tabId: tab.id }, files: [CHAT_SCRIPT] })
-    return true
+    const pong = await api.tabs.sendMessage(tab.id, { type: "QF_PING" })
+    return Boolean(pong && pong.ok)
   } catch {
     return false
   }
@@ -139,7 +140,13 @@ async function saveState(state) {
 
 async function status() {
   const chat = await findTab(CHATGPT_PATTERNS)
-  const ready = chat ? await ensureChatScript(chat) : false
+  let ready = false
+  if (chat && await ensureChatScript(chat)) {
+    try {
+      const pong = await api.tabs.sendMessage(chat.id, { type: "QF_PING" })
+      ready = Boolean(pong?.ok && pong.composer && !pong.stopControl)
+    } catch { /* connected is separate from composer readiness */ }
+  }
   return {
     ok: true,
     version: version(),
