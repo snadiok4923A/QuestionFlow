@@ -618,5 +618,34 @@ function newChatControl(world, onOpen) {
   assert.equal(repeat.ok, false, 'a completed question is not sent again after a rollover')
 }
 
+
+ // Hidden stale editor and a usable replacement with the same selector.
+ {
+   const world = makeWorld('https://chatgpt.com/')
+   const editor = world.composer()
+   const stale = editor.cloneNode(true)
+   stale.setAttribute('hidden', '')
+   editor.before(stale)
+   const pong = await world.call({ type: 'QF_PING' })
+   assert.equal(pong.composer, true)
+   const result = await submit(world, {runId:'hidden-editor',token:'he1',sessionId:'hidden',questionId:'q1',prompt:'Question'})
+   assert.equal(result.ok, true)
+   assert.equal(editor.textContent, 'Question')
+   assert.equal(stale.textContent, '')
+   world.window.close()
+ }
+
+ // The editor disappears briefly during its stability window, then remounts.
+ {
+   const world = makeWorld('https://chatgpt.com/')
+   const editor = world.composer()
+   world.window.setTimeout(() => editor.remove(), 80)
+   world.window.setTimeout(() => world.window.document.body.appendChild(editor), 650)
+   const result = await submit(world, {runId:'remount-editor',token:'re1',sessionId:'remount',questionId:'q1',prompt:'Question'})
+   assert.equal(result.ok, true)
+   assert.equal(editor.textContent, 'Question')
+   world.window.close()
+ }
+
 console.log('PASS: mocked ChatGPT fixtures — initialization, late address, switch, completion, duplicate, progression, interruption, re-key, virtualisation, three questions, re-attach, release, composer draft and availability, conversation rollover, new-chat tracking, manual new chat, usage limit, response preference screen, preference dismissal, slow composer readiness, new-chat readiness, banner New chat rejection, consecutive rollovers')
 process.exit(0)
