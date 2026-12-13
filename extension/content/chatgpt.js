@@ -313,15 +313,39 @@ function serviceRestriction() {
    * can be visible for a moment, so the caller also asks for a settle check.
    */
   function composerReady(el) {
-    if (!el || !el.isConnected) return false
-    if (el.getAttribute && el.getAttribute("aria-disabled") === "true") return false
-    return visible(el)
+    if (!el || !el.isConnected || !visible(el)) return false
+    if (el.getAttribute("aria-disabled") === "true" || el.readOnly ||
+        el.closest('[hidden], [inert], [aria-hidden="true"]')) return false
+    const css = window.getComputedStyle(el)
+    if (css.visibility === "hidden" || css.visibility === "collapse" || css.display === "none") return false
+    return el.tagName === "TEXTAREA" || el.getAttribute("contenteditable") === "true" ||
+      el.getAttribute("contenteditable") === "plaintext-only"
   }
 
   function findComposer() {
     for (const selector of COMPOSER_SELECTORS) {
-      const found = document.querySelector(selector)
-      if (found && composerReady(found)) return found
+      const usable = Array.from(document.querySelectorAll(selector)).filter(composerReady)
+      if (usable.length === 1) return usable[0]
+      // Never choose arbitrarily between two active editors.
+      if (usable.length > 1) return null
+    }
+    return null
+  }
+
+  // Navigation may unmount the editor more than once. An absent or replaced
+  // node restarts the stability window, not the whole automatic queue.
+  async function waitForStableComposer(until) {
+    let candidate = null
+    let stableSince = 0
+    while (Date.now() < until) {
+      const found = findComposer()
+      if (!found || found !== candidate) {
+        candidate = found
+        stableSince = Date.now()
+      } else if (Date.now() - stableSince >= 360) {
+        return candidate
+      }
+      await sleep(120)
     }
     return null
   }
@@ -511,23 +535,8 @@ function serviceRestriction() {
    */
   async function composerState(expected) {
     const until = Date.now() + COMPOSER_WAIT_MS
-    let el = findComposer()
-    while (!el && Date.now() < until) {
-      await sleep(100)
-      el = findComposer()
-    }
-    if (!el) return { el: null, state: "unavailable", text: "" }
-    // Wait until the same node is stable for a moment. A composer that is
-    // swapped during navigation is not ready for text yet.
-    let stableSince = Date.now()
-    while (Date.now() < until) {
-      await sleep(120)
-      const again = findComposer()
-      if (!again) { el = null; break }
-      if (again !== el) { el = again; stableSince = Date.now(); continue }
-      if (Date.now() - stableSince >= 360) break
-    }
-    if (!composerReady(el)) return { el: null, state: "unavailable", text: "" }
+    const el = await waitForStableComposer(until)
+    if (!el || !composerReady(el)) return { el: null, state: "unavailable", text: "" }
     const text = normalize(readComposer(el))
     if (!text) return { el, state: "empty", text }
     const wanted = normalize(expected)
@@ -779,15 +788,8 @@ function serviceRestriction() {
   function resetTracking() {
     activeAuto = null
     runRoutes.clear()
-    sentQuestions.clear()
-    turnIndex.clear()
-    for (const turn of autoTurns.values()) {
-      clearInterval(turn.timer)
-      turn.observer?.disconnect()
-      if (turn.onClick) document.removeEventListener("click", turn.onClick, true)
-    }
-    autoTurns.clear()
-    void writeTurnStore({})
+    // The route anchor belongs to the conversation; submission history belongs
+    // to the session. Keep completed and uncertain turns for duplicate protection.
   }
 
   /**
@@ -814,7 +816,8 @@ function serviceRestriction() {
       const conversation = conversationRoute(location.pathname)
       // A new chat must no longer show the old conversation address.
       const switched = !previous || previous === "/" || conversation !== previous
-      if (composer && shell && empty && switched && !busy() && !contextLimitNotice()) {
+      if (composer && !normalize(readComposer(composer)) && shell && empty && switched &&
+          !busy() && !contextLimitNotice() && !serviceRestriction()) {
         if (candidate !== composer) { candidate = composer; stableSince = 0 }
         if (!stableSince) stableSince = Date.now()
         if (Date.now() - stableSince >= 500) {
@@ -1077,7 +1080,16 @@ function serviceRestriction() {
     }
     // Distinguish a slow page from a draft that belongs to the user. Our own
     // leftover prompt may be replaced; anything else stops the queue untouched.
+    const initialPath = normalizeRoute(location.pathname)
     const place = await composerState(text)
+    // A restriction or full-conversation notice may mount while the editor loads.
+    const restrictedNow = serviceRestriction()
+    if (restrictedNow) return {ok:false,error:"service-restriction: " + restrictedNow}
+    const limitNow = contextLimitNotice()
+    if (limitNow) return {ok:false,error:"conversation-context-limit",detail:limitNow,newChat:Boolean(newChatControl())}
+    if (normalizeRoute(location.pathname) !== initialPath || activeAuto || busy()) {
+      return {ok:false,error:"conversation-changed-check-chat"}
+    }
     if (place.state === "unavailable") {
       log("composer unavailable", key)
       return {ok:false,error:"composer-not-found",detail:"composer not rendered"}
@@ -1137,23 +1149,16 @@ function serviceRestriction() {
         return outcome
       }
       let outcome = await waitForSend(Date.now() + 2500)
-      if (!outcome.button && outcome.reason !== "service-restriction") {
+      if (!outcome.button && /^send-control-(?:not-found|disabled)$/.test(outcome.reason)) {
         // A synthetic paste can land in the DOM without reaching the editor state
         // that enables Send. Re-enter the text through the editor command.
         log("re-syncing composer before send", key, outcome.reason)
         resyncComposer(composer, text)
         outcome = await waitForSend(Date.now() + 2500)
       }
-      let sendByEnter = false
-      if (!outcome.button && !String(outcome.reason).startsWith("service-restriction") &&
-          outcome.reason !== "composer-changed-check-chat" && outcome.reason !== "conversation-turn-changed") {
-        // Last resort: a plain Enter in the editor submits the prompt. Mostly a
-        // newer layout hides the Send control until the editor has focus.
-        log("no send control, trying Enter", key, outcome.reason)
-        pressEnter(findComposer() || composer)
-        sendByEnter = await waitForNewUserTurn(turn, 2000)
-      }
-      if (!outcome.button && !sendByEnter) {
+      // Do not synthesize Enter after a failed or ambiguous Send check.
+      // It may submit without a reliable acknowledgement.
+      if (!outcome.button) {
         if (outcome.reason === "conversation-context-limit") {
           // Nothing was sent. Take back our insertion and let the website decide
           // whether to open a new chat, so a fresh conversation starts clean.
@@ -1169,7 +1174,7 @@ function serviceRestriction() {
       sentQuestions.add(key)
       turn.clicked = true
       turn.clickedAt = Date.now()
-      log(sendByEnter ? "send by Enter" : "send control clicked", key)
+      log("send control clicked", key)
       void rememberTurn(turn)
       turn.observe = createCompletionGate(Date.now())
       turn.onClick = event => {
