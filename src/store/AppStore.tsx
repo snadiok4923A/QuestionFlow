@@ -11,11 +11,13 @@ import {
 import {
   DEFAULT_INSTRUCTIONS,
   DEFAULT_SETTINGS,
+  type AnswerFormat,
   type AppSettings,
   type DocInfo,
   type ExtractedQuestion,
   type InstructionConfig,
   type Question,
+  type QuestionGroup,
   type QuestionStatus,
   type Session,
   type Toast,
@@ -27,7 +29,7 @@ import { extractQuestionsSmart } from '../lib/extract/smart'
 import { findDuplicateGroups } from '../lib/extract/duplicates'
 import { parseFile, textToPages, type ParseProgress } from '../lib/document/parse'
 import { firstActionableId, nextActionableId, nextSelectedId, previousSelectedId, pruneSessionPointers, queueProgress, resolveQuestion as resolveQuestionEntry, selectedQuestions, type ResolutionAction } from '../lib/queue/machine'
-import { buildQuestionPrompt } from '../lib/prompt'
+import { buildGroupPrompt, buildQuestionPrompt } from '../lib/prompt'
 import {
   fetchExtensionStatus,
   fillWithExtension,
@@ -98,6 +100,48 @@ function automaticErrorText(raw: string): string {
     return 'the answer did not reach a verifiable finished state, so the queue stopped. Check ChatGPT, then choose Answered, Skip or Retry for the question.'
   }
   return text
+}
+
+/** Questions that are answered together with a group leader. */
+function groupMembers(session: Session, groupId: string): Question[] {
+  return session.questions.filter(
+    (q) => q.selected && q.groupId === groupId && q.status !== 'skipped',
+  )
+}
+
+function groupOf(session: Session, question: Question): QuestionGroup | undefined {
+  if (!question.groupId) return undefined
+  return session.groups?.find((group) => group.id === question.groupId)
+}
+
+/** The first usable question of a group carries the whole group in one prompt. */
+function isGroupLeader(session: Session, question: Question): boolean {
+  if (!question.groupId) return false
+  const members = groupMembers(session, question.groupId)
+  return members.length > 1 && members[0]?.id === question.id
+}
+
+function isGroupFollower(session: Session, question: Question): boolean {
+  if (!question.groupId) return false
+  const members = groupMembers(session, question.groupId)
+  return members.length > 1 && members[0]?.id !== question.id
+}
+
+/** The prompt for one send. A group leader carries all of its group's questions. */
+export function promptForQuestion(session: Session, question: Question): string {
+  const group = groupOf(session, question)
+  if (group && isGroupLeader(session, question)) {
+    return buildGroupPrompt(group, groupMembers(session, group.id), session.instructions)
+  }
+  return buildQuestionPrompt(question, session.instructions, group)
+}
+
+/** Unfinished groupmates covered by the leader's single answer. */
+function coveredGroupIds(session: Session, question: Question): string[] {
+  if (!isGroupLeader(session, question) || !question.groupId) return []
+  return groupMembers(session, question.groupId)
+    .filter((q) => q.id !== question.id && !['completed', 'skipped'].includes(q.status))
+    .map((q) => q.id)
 }
 
 /**
@@ -335,6 +379,14 @@ export interface AppContextValue {
   resetInterruptedQuestions: () => Promise<void>
   resolveQuestion: (id: string, action: ResolutionAction) => void
   clearReview: (id: string) => void
+  groups: QuestionGroup[]
+  createGroup: (ids: string[]) => void
+  updateGroup: (id: string, patch: Partial<QuestionGroup>) => void
+  deleteGroup: (id: string) => void
+  removeFromGroup: (ids: string[]) => void
+  setPromptFor: (ids: string[], prompt: string) => void
+  setFormatFor: (ids: string[], format?: AnswerFormat) => void
+  setReviewFor: (ids: string[], needsReview: boolean) => void
   isRunning: () => boolean
 }
 
@@ -449,6 +501,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   )
   const queue = useMemo(() => (session ? selectedQuestions(session.questions) : []), [session])
   const progress = useMemo(() => queueProgress(session?.questions ?? []), [session?.questions])
+  const groups = useMemo(() => session?.groups ?? [], [session])
   const activeQuestion = useMemo(
     () => session?.questions.find((q) => q.id === session.activeQuestionId) ?? queue[0] ?? null,
     [session, queue],
@@ -937,7 +990,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const result = await fillWithExtension({
           questionId: question.id,
           questionText: question.text,
-          prompt: buildQuestionPrompt(question, current.instructions),
+          prompt: promptForQuestion(current, question),
           index: index >= 0 ? index + 1 : 1,
           total: queue.length,
           force: options.force,
@@ -992,20 +1045,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!question || ['completed', 'skipped'].includes(question.status)) return
       // During a run only the acknowledged, currently filled prompt can advance it.
       if (current.running && (current.filledQuestionId !== id || question.status !== 'processing')) return
-      const nextId = nextActionableId(current.questions, id)
       dispatch({
         type: 'question:patch',
         sessionId: current.id,
         id,
         patch: { status: 'completed', answeredAt: now(), error: undefined },
       })
+      // A grouped submission answers every question in its group.
+      for (const covered of coveredGroupIds(current, question)) {
+        dispatch({
+          type: 'question:patch',
+          sessionId: current.id,
+          id: covered,
+          patch: { status: 'completed', answeredAt: now(), error: undefined },
+        })
+      }
 
+      const after = currentSession()
+      const nextId = after ? nextActionableId(after.questions, id) : undefined
       if (nextId && nextId !== id) {
         patchSession({ activeQuestionId: nextId })
         if (current.running) void sendQuestion(nextId)
       } else {
         patchSession({ running: false })
-        const remaining = current.questions.some((q) => q.selected && q.id !== id && !['completed', 'skipped'].includes(q.status))
+        const remaining = (after ?? current).questions.some(
+          (q) => q.selected && q.id !== id && !['completed', 'skipped'].includes(q.status),
+        )
         if (remaining) toast('info', 'Earlier questions remain. Press Start to continue.')
         else toast('success', 'All selected questions are completed or skipped.')
       }
@@ -1183,7 +1248,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const current = currentSession()
         const question = current?.questions.find(q => q.id === payload.questionId)
         if (!current || !question?.selected || question.status !== 'processing' ||
-            buildQuestionPrompt(question, current.instructions) !== payload.prompt) return attempt
+            promptForQuestion(current, question) !== payload.prompt) return attempt
         attempt = await submitAutomaticTurn(payload)
       }
       return attempt
@@ -1210,9 +1275,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // The user clears the amber warning first, so a link, header or OCR
         // fragment cannot become a prompt on its own.
         const held = openQueue.filter(q => q.status === 'pending' && q.needsReview)
+        // A group is sent once, through its leader. Its other questions are covered
+        // by the same answer and are not planned again.
         const planned = openQueue
-          .filter(q => q.status === 'pending' && !q.needsReview)
-          .map(q => ({id:q.id,prompt:buildQuestionPrompt(q,open ? open.instructions : current.instructions)}))
+          .filter(q => q.status === 'pending' && !q.needsReview && !(open && isGroupFollower(open, q)))
+          .map(q => ({id:q.id,prompt:open ? promptForQuestion(open, q) : buildQuestionPrompt(q,current.instructions)}))
         if (held.length) toast('info',`${held.length} question(s) are held for review and stay out of this run. Clear their amber warning on the Questions page when they are ready.`)
         if (!planned.length) { toast('info','No pending questions.'); return }
         for (const item of planned) {
@@ -1220,7 +1287,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (run.stopped || currentSession()?.id !== run.sessionId) break
           const latest = currentSession()
           const q = latest?.questions.find(x => x.id === item.id)
-          if (!latest || !q?.selected || q.status !== 'pending' || buildQuestionPrompt(q,latest.instructions) !== item.prompt) {
+          if (!latest || !q?.selected || q.status !== 'pending' || promptForQuestion(latest, q) !== item.prompt) {
             throw new Error('A question was deleted, excluded or edited during the run. Start again after reviewing the queue.')
           }
           pendingId = item.id
@@ -1322,6 +1389,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
           console.info('[QF] queue: answer completed, advancing', item.id)
           dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,
             patch:{status:'completed',answeredAt:now(),error:undefined,auto:undefined}})
+          // The group answer covers every question in the group.
+          const finishedSession = currentSession()
+          const finishedQuestion = finishedSession?.questions.find(x => x.id === item.id)
+          if (finishedSession && finishedQuestion) {
+            for (const covered of coveredGroupIds(finishedSession, finishedQuestion)) {
+              dispatch({type:'question:patch',sessionId:run.sessionId,id:covered,
+                patch:{status:'completed',answeredAt:now(),error:undefined,auto:undefined}})
+            }
+          }
           patchSession({autoPendingId:undefined},run.sessionId)
           pendingId = undefined
           await saveSessions(mirror.current.sessions)
@@ -1636,6 +1712,138 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [currentSession, dispatch],
   )
 
+  /** Joins the selected questions into one group with a shared prompt. */
+  const createGroup = useCallback(
+    (ids: string[]) => {
+      const current = currentSession()
+      if (!current) return
+      const memberIds = current.questions.filter((q) => ids.includes(q.id)).map((q) => q.id)
+      if (memberIds.length < 2) {
+        toast('info', 'Select at least two questions to make a group.')
+        return
+      }
+      const group: QuestionGroup = {
+        id: crypto.randomUUID(),
+        name: `Group ${(current.groups?.length ?? 0) + 1}`,
+        answerMode: 'separate',
+      }
+      dispatch({
+        type: 'session:patch',
+        id: current.id,
+        patch: {
+          groups: [...(current.groups ?? []), group],
+          questions: current.questions.map((q) =>
+            memberIds.includes(q.id) ? { ...q, groupId: group.id } : q,
+          ),
+        },
+      })
+      toast('success', `${memberIds.length} questions grouped.`)
+    },
+    [currentSession, dispatch, toast],
+  )
+
+  const updateGroup = useCallback(
+    (id: string, patch: Partial<QuestionGroup>) => {
+      const current = currentSession()
+      if (!current) return
+      dispatch({
+        type: 'session:patch',
+        id: current.id,
+        patch: {
+          groups: (current.groups ?? []).map((group) =>
+            group.id === id ? { ...group, ...patch } : group,
+          ),
+        },
+      })
+    },
+    [currentSession, dispatch],
+  )
+
+  const deleteGroup = useCallback(
+    (id: string) => {
+      const current = currentSession()
+      if (!current) return
+      dispatch({
+        type: 'session:patch',
+        id: current.id,
+        patch: {
+          groups: (current.groups ?? []).filter((group) => group.id !== id),
+          questions: current.questions.map((q) =>
+            q.groupId === id ? { ...q, groupId: undefined } : q,
+          ),
+        },
+      })
+      toast('info', 'Group removed. Its questions stay in the list.')
+    },
+    [currentSession, dispatch, toast],
+  )
+
+  const removeFromGroup = useCallback(
+    (ids: string[]) => {
+      const current = currentSession()
+      if (!current) return
+      dispatch({
+        type: 'session:patch',
+        id: current.id,
+        patch: {
+          questions: current.questions.map((q) =>
+            ids.includes(q.id) ? { ...q, groupId: undefined } : q,
+          ),
+        },
+      })
+    },
+    [currentSession, dispatch],
+  )
+
+  const setPromptFor = useCallback(
+    (ids: string[], prompt: string) => {
+      const current = currentSession()
+      if (!current) return
+      for (const id of ids) {
+        dispatch({
+          type: 'question:patch',
+          sessionId: current.id,
+          id,
+          patch: { prompt: prompt.trim() || undefined },
+        })
+      }
+    },
+    [currentSession, dispatch],
+  )
+
+  const setFormatFor = useCallback(
+    (ids: string[], format?: AnswerFormat) => {
+      const current = currentSession()
+      if (!current) return
+      for (const id of ids) {
+        dispatch({ type: 'question:patch', sessionId: current.id, id, patch: { format } })
+      }
+    },
+    [currentSession, dispatch],
+  )
+
+  const setReviewFor = useCallback(
+    (ids: string[], needsReview: boolean) => {
+      const current = currentSession()
+      if (!current) return
+      for (const id of ids) {
+        const question = current.questions.find((q) => q.id === id)
+        dispatch({
+          type: 'question:patch',
+          sessionId: current.id,
+          id,
+          patch: {
+            needsReview,
+            reviewReason: needsReview
+              ? question?.reviewReason ?? 'Marked for review. Check the wording before sending.'
+              : undefined,
+          },
+        })
+      }
+    },
+    [currentSession, dispatch],
+  )
+
   const isRunning = useCallback(() => Boolean(currentSession()?.running), [currentSession])
 
   const refreshExtension = useCallback(async () => {
@@ -1756,6 +1964,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       resetInterruptedQuestions,
       resolveQuestion: resolveInterrupted,
       clearReview,
+      groups,
+      createGroup,
+      updateGroup,
+      deleteGroup,
+      removeFromGroup,
+      setPromptFor,
+      setFormatFor,
+      setReviewFor,
       isRunning,
     }),
     [
@@ -1807,6 +2023,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       resetInterruptedQuestions,
       resolveInterrupted,
       clearReview,
+      groups,
+      createGroup,
+      updateGroup,
+      deleteGroup,
+      removeFromGroup,
+      setPromptFor,
+      setFormatFor,
+      setReviewFor,
       isRunning,
     ],
   )

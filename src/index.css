@@ -1,49 +1,38 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu,
-    Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
+  --font-sans: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    'Helvetica Neue', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
 
-  /* Surfaces */
-  --color-app: #100d12;
-  --color-surface: #1b151d;
-  --color-elevated: #221a25;
-  --color-card: #170f19;
+  /* Surfaces — black first */
+  --color-app: #050505;
+  --color-surface: #0a0a0a;
+  --color-elevated: #111111;
+  --color-card: #151515;
+  --color-raised: #1a1a1a;
 
   /* Text */
-  --color-ink: #f4eef5;
-  --color-ink-2: #b7a8b9;
-  --color-ink-3: #8b7c8d;
+  --color-ink: #eaeaea;
+  --color-ink-2: #a8a8a8;
+  --color-ink-3: #6e6e6e;
 
   /* Lines */
-  --color-line: rgba(74, 56, 78, 0.55);
-  --color-line-soft: rgba(74, 56, 78, 0.3);
+  --color-line: rgba(255, 255, 255, 0.08);
+  --color-line-soft: rgba(255, 255, 255, 0.05);
 
-  /* Dark raspberry accent */
-  --color-brand: #be185d;
-  --color-brand-2: #db2777;
-  --color-brand-hover: #9d174d;
-  --color-brand-soft: #f472b6;
+  /* Pink accent */
+  --color-brand: #c42759;
+  --color-brand-2: #e23a72;
+  --color-brand-hover: #a81d49;
+  --color-brand-soft: #f06a96;
+  --color-wine: #550416;
+  --color-wine-deep: #2c0107;
 }
 
 :root {
   color-scheme: dark;
-  --qf-scroll: rgba(120, 96, 126, 0.35);
-}
-
-[data-theme='light'] {
-  color-scheme: light;
-  --color-app: #f4f5f7;
-  --color-surface: #ffffff;
-  --color-elevated: #fbfafc;
-  --color-card: #ffffff;
-  --color-ink: #17131a;
-  --color-ink-2: #4d4552;
-  --color-ink-3: #857c8b;
-  --color-line: rgba(148, 138, 156, 0.32);
-  --color-line-soft: rgba(148, 138, 156, 0.18);
-  --qf-scroll: rgba(120, 108, 128, 0.3);
+  --qf-scroll: rgba(255, 255, 255, 0.14);
 }
 
 html,
@@ -62,7 +51,7 @@ body {
 }
 
 ::selection {
-  background: rgba(219, 39, 119, 0.32);
+  background: rgba(196, 39, 89, 0.35);
 }
 
 * {
@@ -87,9 +76,18 @@ body {
 }
 
 @layer utilities {
-  .qf-grid-bg {
-    background-image: radial-gradient(var(--color-line-soft) 1px, transparent 1px);
-    background-size: 22px 22px;
+  .qf-glow {
+    box-shadow: 0 0 0 1px rgba(196, 39, 89, 0.25), 0 18px 50px -24px rgba(196, 39, 89, 0.55);
+  }
+  .qf-card {
+    background-color: var(--color-surface);
+    border: 1px solid var(--color-line);
+    border-radius: 1rem;
+  }
+  .qf-ambient {
+    background:
+      radial-gradient(600px 300px at 85% -10%, rgba(196, 39, 89, 0.16), transparent 70%),
+      radial-gradient(500px 260px at 0% 100%, rgba(85, 4, 22, 0.28), transparent 70%);
   }
 
   .animate-fade-in {
@@ -99,20 +97,10 @@ body {
     animation: qf-rise 180ms ease-out both;
   }
   .animate-pop {
-    animation: qf-pop 140ms ease-out both;
+    animation: qf-pop 160ms ease-out both;
   }
   .animate-pulse-soft {
-    animation: qf-pulse 1.6s ease-in-out infinite;
-  }
-  .shimmer {
-    background: linear-gradient(
-      90deg,
-      transparent,
-      rgba(244, 114, 182, 0.16),
-      transparent
-    );
-    background-size: 200% 100%;
-    animation: qf-shimmer 1.4s linear infinite;
+    animation: qf-pulse 1.8s ease-in-out infinite;
   }
 }
 
@@ -137,7 +125,7 @@ body {
 @keyframes qf-pop {
   from {
     opacity: 0;
-    transform: scale(0.97);
+    transform: scale(0.98);
   }
   to {
     opacity: 1;
@@ -151,14 +139,6 @@ body {
   }
   50% {
     opacity: 0.45;
-  }
-}
-@keyframes qf-shimmer {
-  from {
-    background-position: 200% 0;
-  }
-  to {
-    background-position: -200% 0;
   }
 }
 
@@ -200,7 +180,7 @@ body {
   color: var(--color-ink-2);
 }
 .answer-prose strong {
-  color: var(--color-ink);
+  color: #fff;
   font-weight: 600;
 }
 .answer-prose em {
@@ -222,13 +202,13 @@ body {
 .answer-prose code {
   font-family: var(--font-mono);
   font-size: 0.8em;
-  background: color-mix(in srgb, var(--color-brand) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-brand) 22%, transparent);
+  background: rgba(196, 39, 89, 0.12);
+  border: 1px solid rgba(196, 39, 89, 0.24);
   border-radius: 4px;
   padding: 0.1em 0.35em;
 }
 .answer-prose pre {
-  background: var(--color-card);
+  background: var(--color-elevated);
   border: 1px solid var(--color-line);
   border-radius: 10px;
   padding: 0.75rem 0.85rem;
@@ -257,7 +237,7 @@ body {
   vertical-align: top;
 }
 .answer-prose th {
-  background: color-mix(in srgb, var(--color-brand) 10%, transparent);
+  background: rgba(196, 39, 89, 0.1);
   font-weight: 600;
 }
 .answer-prose hr {

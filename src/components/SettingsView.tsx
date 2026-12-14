@@ -1,21 +1,15 @@
 import {
-  Camera,
   Globe,
-  Moon,
-  Palette,
   PlugZap,
   RefreshCw,
   RotateCcw,
   Settings,
   ShieldCheck,
-  Sun,
-  Wand2,
 } from 'lucide-react'
 import { useApp } from '../store/AppStore'
 import { DEFAULT_INSTRUCTIONS } from '../types'
 import { Badge, Button, Card, Field, Input, SectionTitle, Select, Textarea, Toggle } from './ui'
 import { ExtensionBadge } from './ExtensionStatus'
-import { cn } from '../lib/utils'
 
 export function SettingsView() {
   const { state, session, updateSettings, setInstructions, refreshExtension } = useApp()
@@ -28,7 +22,7 @@ export function SettingsView() {
       <SectionTitle
         icon={<Settings className="h-4 w-4" />}
         title="Settings"
-        description="Answer instructions, extension connection, appearance and local storage. Changes are saved automatically."
+        description="Saved automatically."
       />
 
       <Card
@@ -226,34 +220,8 @@ export function SettingsView() {
         </div>
       </Card>
 
-      <Card title="Appearance & extraction" subtitle="How QuestionFlow looks and reads scanned pages.">
+      <Card title="Extraction" subtitle="Language for scanned pages.">
         <div className="space-y-4 p-4">
-          <Field label="Theme">
-            <div className="flex gap-1.5">
-              {(
-                [
-                  { id: 'dark', label: 'Dark', icon: <Moon className="h-3.5 w-3.5" /> },
-                  { id: 'light', label: 'Light', icon: <Sun className="h-3.5 w-3.5" /> },
-                ] as const
-              ).map((option) => (
-                <button
-                  key={option.id}
-                  type="button"
-                  onClick={() => updateSettings({ theme: option.id })}
-                  className={cn(
-                    'flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs transition-colors',
-                    settings.theme === option.id
-                      ? 'border-brand/50 bg-brand/10 text-ink'
-                      : 'border-line bg-app/50 text-ink-3 hover:text-ink',
-                  )}
-                >
-                  {option.icon}
-                  {option.label}
-                </button>
-              ))}
-            </div>
-          </Field>
-
           <Field
             label="OCR language"
             htmlFor="ocr"
@@ -300,11 +268,8 @@ export function SettingsView() {
               completed
             </Badge>
           </div>
-          <p className="flex items-center gap-1.5 text-[10px] text-ink-3">
-            <Camera className="h-3 w-3" />
-            Scanned pages use OCR; diagrams are kept as words on the page, not as images.
-            <Palette className="ml-2 hidden h-3 w-3" />
-            <Wand2 className="hidden h-3 w-3" />
+          <p className="text-[10px] text-ink-3">
+            Scanned pages use OCR. Diagrams are kept as page text, not as images.
           </p>
         </div>
       </Card>

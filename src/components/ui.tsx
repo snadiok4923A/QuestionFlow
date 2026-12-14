@@ -19,13 +19,13 @@ type Size = 'sm' | 'md'
 
 const VARIANTS: Record<Variant, string> = {
   primary:
-    'bg-brand text-white border border-brand hover:bg-brand-hover shadow-lg shadow-brand/20',
+    'bg-brand text-white border border-brand/70 hover:bg-brand-2 shadow-[0_10px_30px_-14px_rgba(196,39,89,0.9)]',
   secondary:
-    'bg-elevated text-ink-2 border border-line hover:bg-app hover:text-ink hover:border-brand/40',
+    'bg-elevated text-ink-2 border border-line hover:bg-raised hover:text-ink hover:border-brand/40',
   ghost: 'text-ink-2 border border-transparent hover:bg-elevated hover:text-ink',
   danger:
-    'bg-red-500/10 text-red-400 border border-red-500/30 hover:bg-red-500/20 hover:text-red-300',
-  soft: 'bg-brand/10 text-brand-soft border border-brand/25 hover:bg-brand/20 hover:text-ink',
+    'bg-brand/10 text-brand-soft border border-brand/30 hover:bg-brand/20 hover:text-ink',
+  soft: 'bg-brand/12 text-brand-soft border border-brand/30 hover:bg-brand/20 hover:text-ink',
 }
 
 const SIZES: Record<Size, string> = {
@@ -53,7 +53,7 @@ export function Button({
       disabled={disabled || loading}
       className={cn(
         'inline-flex items-center justify-center font-medium transition-all duration-150 select-none',
-        'active:scale-[0.985] disabled:opacity-40 disabled:pointer-events-none cursor-pointer',
+        'active:scale-[0.985] disabled:opacity-35 disabled:pointer-events-none cursor-pointer',
         VARIANTS[variant],
         SIZES[size],
         className,
@@ -79,7 +79,30 @@ export function IconButton({
       title={label}
       className={cn(
         'inline-flex items-center justify-center w-7 h-7 rounded-lg text-ink-3 transition-all duration-150',
-        'hover:bg-elevated hover:text-ink active:scale-95 disabled:opacity-30 disabled:pointer-events-none cursor-pointer',
+        'hover:bg-elevated hover:text-ink active:scale-95 disabled:opacity-25 disabled:pointer-events-none cursor-pointer',
+        className,
+      )}
+      {...rest}
+    >
+      {children}
+    </button>
+  )
+}
+
+/** Front-page action that opens ChatGPT. */
+export function BrandButton({
+  className,
+  children,
+  ...rest
+}: ButtonHTMLAttributes<HTMLButtonElement>) {
+  return (
+    <button
+      type="button"
+      className={cn(
+        'inline-flex items-center justify-center gap-2 rounded-xl bg-brand px-4 py-2.5 text-xs font-semibold text-white',
+        'border border-brand/70 transition-all duration-200 hover:bg-brand-2',
+        'shadow-[0_14px_40px_-18px_rgba(196,39,89,1)] active:scale-[0.985]',
+        'disabled:opacity-40 disabled:pointer-events-none cursor-pointer',
         className,
       )}
       {...rest}
@@ -92,7 +115,7 @@ export function IconButton({
 /* ------------------------------------------------------------------- Inputs */
 
 const FIELD =
-  'w-full rounded-xl bg-app/50 border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-3 transition-colors focus:border-brand focus:outline-none disabled:opacity-50'
+  'w-full rounded-xl bg-app border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-3 transition-colors focus:border-brand focus:outline-none disabled:opacity-50'
 
 export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return <input className={cn(FIELD, className)} {...rest} />
@@ -123,7 +146,7 @@ export function Field({
 }) {
   return (
     <div className="space-y-1.5">
-      <label htmlFor={htmlFor} className="block text-[11px] font-semibold uppercase tracking-wider text-ink-3">
+      <label htmlFor={htmlFor} className="block text-[11px] font-medium text-ink-3">
         {label}
       </label>
       {children}
@@ -199,10 +222,75 @@ export function Checkbox({
         ref={(el) => {
           if (el) el.indeterminate = Boolean(indeterminate)
         }}
-        className="w-3.5 h-3.5 rounded border-line bg-app accent-[var(--color-brand-2)] cursor-pointer"
+        className="w-3.5 h-3.5 rounded border-line bg-app accent-[var(--color-brand)] cursor-pointer"
       />
       <span className="text-xs text-ink-2">{label}</span>
     </label>
+  )
+}
+
+/** Small selectable pill used for filters, formats and modes. */
+export function Chip({
+  active = false,
+  className,
+  children,
+  ...rest
+}: ButtonHTMLAttributes<HTMLButtonElement> & { active?: boolean }) {
+  return (
+    <button
+      type="button"
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-all duration-150 cursor-pointer',
+        active
+          ? 'border-brand/50 bg-brand/15 text-ink'
+          : 'border-line bg-surface text-ink-3 hover:border-brand/30 hover:text-ink',
+        className,
+      )}
+      {...rest}
+    >
+      {children}
+    </button>
+  )
+}
+
+export function Segmented<T extends string>({
+  value,
+  onChange,
+  options,
+  className,
+  label,
+}: {
+  value: T
+  onChange: (value: T) => void
+  options: Array<{ id: T; label: string; icon?: ReactNode }>
+  className?: string
+  label?: string
+}) {
+  return (
+    <div
+      role="tablist"
+      aria-label={label ?? 'View'}
+      className={cn('inline-flex items-center gap-0.5 rounded-xl border border-line bg-app p-0.5', className)}
+    >
+      {options.map((option) => (
+        <button
+          key={option.id}
+          type="button"
+          role="tab"
+          aria-selected={value === option.id}
+          onClick={() => onChange(option.id)}
+          className={cn(
+            'inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1.5 text-[11px] transition-colors cursor-pointer',
+            value === option.id
+              ? 'bg-brand/15 text-ink'
+              : 'text-ink-3 hover:bg-elevated hover:text-ink',
+          )}
+        >
+          {option.icon}
+          {option.label}
+        </button>
+      ))}
+    </div>
   )
 }
 
@@ -224,7 +312,7 @@ export function Card({
   return (
     <section className={cn('rounded-2xl border border-line bg-surface', className)}>
       {(title || action) && (
-        <header className="flex items-center justify-between gap-3 px-4 py-3 border-b border-line-soft">
+        <header className="flex items-center justify-between gap-3 border-b border-line-soft px-4 py-3">
           <div className="min-w-0">
             {title && <h2 className="text-xs font-semibold tracking-wide text-ink">{title}</h2>}
             {subtitle && <p className="mt-0.5 text-[11px] text-ink-3">{subtitle}</p>}
@@ -260,7 +348,7 @@ export function ProgressBar({
       aria-valuemin={0}
       aria-valuemax={100}
       aria-label={label ?? 'Progress'}
-      className={cn('w-full overflow-hidden rounded-full bg-app', height, className)}
+      className={cn('w-full overflow-hidden rounded-full bg-elevated', height, className)}
     >
       <div
         className={cn('h-full rounded-full transition-all duration-500 ease-out', color)}
@@ -273,20 +361,20 @@ export function ProgressBar({
 /* ------------------------------------------------------------------ Status */
 
 const STATUS_STYLE: Record<QuestionStatus, { label: string; className: string; dot: string }> = {
-  pending: { label: 'Pending', className: 'text-ink-3 border-line bg-app/60', dot: 'bg-ink-3' },
+  pending: { label: 'Pending', className: 'text-ink-3 border-line bg-elevated', dot: 'bg-ink-3' },
   processing: {
     label: 'Processing',
     className: 'text-brand-soft border-brand/40 bg-brand/10',
     dot: 'bg-brand-soft animate-pulse',
   },
   completed: {
-    label: 'Completed',
-    className: 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10',
+    label: 'Answered',
+    className: 'text-emerald-300 border-emerald-500/25 bg-emerald-500/10',
     dot: 'bg-emerald-400',
   },
-  paused: { label: 'Paused', className: 'text-amber-300 border-amber-500/30 bg-amber-500/10', dot: 'bg-amber-400' },
-  skipped: { label: 'Skipped', className: 'text-ink-2 border-line bg-elevated', dot: 'bg-ink-3' },
-  failed: { label: 'Failed', className: 'text-red-300 border-red-500/30 bg-red-500/10', dot: 'bg-red-400' },
+  paused: { label: 'Paused', className: 'text-amber-300 border-amber-500/25 bg-amber-500/10', dot: 'bg-amber-400' },
+  skipped: { label: 'Skipped', className: 'text-ink-3 border-line bg-surface', dot: 'bg-ink-3' },
+  failed: { label: 'Failed', className: 'text-rose-300 border-rose-500/25 bg-rose-500/10', dot: 'bg-rose-400' },
 }
 
 export function StatusBadge({ status, className }: { status: QuestionStatus; className?: string }) {
@@ -315,11 +403,11 @@ export function Badge({
   className?: string
 }) {
   const tones = {
-    neutral: 'border-line bg-app/60 text-ink-3',
+    neutral: 'border-line bg-elevated text-ink-3',
     brand: 'border-brand/30 bg-brand/10 text-brand-soft',
     emerald: 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300',
     amber: 'border-amber-500/25 bg-amber-500/10 text-amber-300',
-    red: 'border-red-500/25 bg-red-500/10 text-red-300',
+    red: 'border-rose-500/25 bg-rose-500/10 text-rose-300',
   }
   return (
     <span
@@ -371,7 +459,7 @@ export function Modal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4 animate-fade-in"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 animate-fade-in backdrop-blur-sm"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose()
       }}
@@ -396,7 +484,7 @@ export function Modal({
         </header>
         <div className="max-h-[70vh] overflow-y-auto px-5 py-4">{children}</div>
         {footer && (
-          <footer className="flex items-center justify-end gap-2 border-t border-line-soft bg-app/40 px-5 py-3">
+          <footer className="flex items-center justify-end gap-2 border-t border-line-soft bg-app/60 px-5 py-3">
             {footer}
           </footer>
         )}
@@ -417,7 +505,7 @@ export function EmptyState({
 }: {
   icon: ReactNode
   title: string
-  description: string
+  description?: string
   action?: ReactNode
   className?: string
 }) {
@@ -427,7 +515,7 @@ export function EmptyState({
         {icon}
       </div>
       <h3 className="text-sm font-medium text-ink">{title}</h3>
-      <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-ink-3">{description}</p>
+      {description && <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-ink-3">{description}</p>}
       {action && <div className="mt-5">{action}</div>}
     </div>
   )
@@ -437,7 +525,7 @@ export function EmptyState({
 
 export function ToastViewport({ toasts, dismiss }: { toasts: Toast[]; dismiss: (id: string) => void }) {
   return createPortal(
-    <div className="pointer-events-none fixed bottom-20 left-1/2 z-[60] flex w-full max-w-md -translate-x-1/2 flex-col gap-2 px-4">
+    <div className="pointer-events-none fixed bottom-24 left-1/2 z-[60] flex w-full max-w-md -translate-x-1/2 flex-col gap-2 px-4">
       {toasts.map((toast) => (
         <ToastRow key={toast.id} toast={toast} dismiss={dismiss} />
       ))}
@@ -456,7 +544,7 @@ function ToastRow({ toast, dismiss }: { toast: Toast; dismiss: (id: string) => v
     toast.kind === 'success' ? (
       <Check className="w-3.5 h-3.5 text-emerald-400" />
     ) : toast.kind === 'error' ? (
-      <AlertCircle className="w-3.5 h-3.5 text-red-400" />
+      <AlertCircle className="w-3.5 h-3.5 text-brand-soft" />
     ) : (
       <Info className="w-3.5 h-3.5 text-brand-soft" />
     )
@@ -465,8 +553,8 @@ function ToastRow({ toast, dismiss }: { toast: Toast; dismiss: (id: string) => v
     <div
       role="status"
       className={cn(
-        'pointer-events-auto flex items-start gap-2.5 rounded-xl border bg-surface/95 px-3.5 py-2.5 shadow-xl backdrop-blur-md animate-rise',
-        toast.kind === 'error' ? 'border-red-500/40' : 'border-line',
+        'pointer-events-auto flex items-start gap-2.5 rounded-xl border bg-elevated/95 px-3.5 py-2.5 shadow-xl backdrop-blur-md animate-rise',
+        toast.kind === 'error' ? 'border-brand/40' : 'border-line',
       )}
     >
       <span className="mt-0.5 flex-none">{icon}</span>
@@ -492,16 +580,16 @@ export function SectionTitle({
   action?: ReactNode
 }) {
   return (
-    <div className="flex flex-wrap items-start justify-between gap-3">
-      <div className="flex items-start gap-3">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-3">
         {icon && (
-          <div className="flex h-9 w-9 flex-none items-center justify-center rounded-xl border border-brand/20 bg-brand/10 text-brand-soft">
+          <div className="flex h-9 w-9 flex-none items-center justify-center rounded-xl border border-brand/25 bg-brand/10 text-brand-soft">
             {icon}
           </div>
         )}
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-ink">{title}</h1>
-          {description && <p className="mt-0.5 max-w-2xl text-xs leading-relaxed text-ink-3">{description}</p>}
+          {description && <p className="mt-0.5 max-w-2xl text-[11px] leading-relaxed text-ink-3">{description}</p>}
         </div>
       </div>
       {action}
@@ -537,4 +625,3 @@ export function CopyButton({
     </Button>
   )
 }
-

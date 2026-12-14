@@ -9,12 +9,11 @@ import {
   RefreshCw,
   ScanText,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react'
 import { useApp } from '../store/AppStore'
-import { Badge, Button, Card, ProgressBar, SectionTitle, Textarea } from './ui'
+import { Badge, Button, Modal, ProgressBar, Textarea } from './ui'
 import { DocumentPreview } from './DocumentPreview'
-import { cn, formatBytes, formatDate } from '../lib/utils'
+import { cn, formatBytes } from '../lib/utils'
 
 const ACCEPT = '.pdf,.docx,.txt,.md,application/pdf,text/plain'
 
@@ -29,6 +28,7 @@ export function UploadView() {
   const busy = Boolean(state.parse)
   const parse = state.parse
   const doc = session?.doc
+  const questionCount = session?.questions.length ?? 0
 
   const handleFiles = (files: FileList | null) => {
     const file = files?.[0]
@@ -43,26 +43,19 @@ export function UploadView() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-5 p-4 pb-10 sm:p-6">
-      <SectionTitle
-        icon={<FileUp className="h-4 w-4" />}
-        title="Upload a document"
-        description="QuestionFlow reads your paper, strips out the existing answers and keeps the original questions — numbering, marks and order intact."
-        action={
-          doc ? (
-            <div className="flex items-center gap-2">
-              <Button size="sm" onClick={() => setPreviewOpen(true)}>
-                <Eye className="h-3.5 w-3.5" />
-                Preview source
-              </Button>
-              <Button size="sm" variant="soft" onClick={() => setView('questions')}>
-                {session?.questions.length ?? 0} questions
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          ) : undefined
-        }
-      />
+    <div className="relative mx-auto flex w-full max-w-2xl flex-col gap-4 p-4 pb-24 pt-8 sm:p-6 sm:pt-14">
+      <div className="qf-ambient pointer-events-none absolute inset-x-0 -top-24 -z-10 h-72 opacity-70" />
+
+      <div>
+        <p className="text-[10px] uppercase tracking-[0.2em] text-brand-soft/80">QuestionFlow</p>
+        <h1 className="mt-2 text-2xl font-semibold tracking-tight text-ink sm:text-3xl">
+          Turn a paper into answered questions.
+        </h1>
+        <p className="mt-2 max-w-md text-[12px] leading-relaxed text-ink-3">
+          Upload a PDF, DOCX or text file. Questions are extracted, answers removed, and each one is
+          sent to ChatGPT in order.
+        </p>
+      </div>
 
       <div
         onDragOver={(event) => {
@@ -72,11 +65,11 @@ export function UploadView() {
         onDragLeave={() => setDragging(false)}
         onDrop={onDrop}
         className={cn(
-          'relative flex flex-col items-center justify-center rounded-2xl border border-dashed px-6 py-12 text-center transition-all duration-200',
+          'relative flex flex-col items-center justify-center rounded-2xl border border-dashed px-6 py-10 text-center transition-all duration-200',
           dragging
-            ? 'border-brand bg-brand/10'
-            : 'border-line bg-surface/60 hover:border-brand/45 hover:bg-surface',
-          busy && 'pointer-events-none opacity-70',
+            ? 'border-brand bg-brand/10 qf-glow'
+            : 'border-line bg-surface hover:border-brand/40',
+          busy && 'pointer-events-none opacity-80',
         )}
       >
         <input
@@ -90,18 +83,11 @@ export function UploadView() {
             event.target.value = ''
           }}
         />
-        <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-brand/25 bg-brand/10">
-          {busy ? (
-            <Loader2 className="h-5 w-5 animate-spin text-brand-soft" />
-          ) : (
-            <FileUp className="h-5 w-5 text-brand-soft" />
-          )}
-        </div>
 
         {busy && parse ? (
-          <div className="w-full max-w-md space-y-3 animate-fade-in">
+          <div className="w-full max-w-sm space-y-3 animate-fade-in">
+            <Loader2 className="mx-auto h-5 w-5 animate-spin text-brand-soft" />
             <p className="truncate text-sm font-medium text-ink">{parse.fileName}</p>
-            <p className="text-[11px] text-ink-3">{parse.progress?.message ?? 'Working…'}</p>
             <ProgressBar
               value={
                 parse.progress && parse.progress.total > 0
@@ -110,167 +96,150 @@ export function UploadView() {
               }
               label="Document processing progress"
             />
-            <p className="font-mono text-[10px] text-ink-3">
-              {parse.progress?.stage === 'ocr' ? 'OCR' : 'EXTRACT'} ·{' '}
-              {parse.progress?.page ?? 0}/{parse.progress?.total ?? 0}
+            <p className="text-[10px] text-ink-3">
+              {parse.progress?.message ?? 'Working…'}
+              {parse.progress?.total ? ` · ${parse.progress.page}/${parse.progress.total}` : ''}
             </p>
           </div>
         ) : (
           <>
-            <p className="text-sm font-medium text-ink">
-              {dragging ? 'Drop to extract questions' : 'Drop your question paper here'}
-            </p>
-            <p className="mt-1 text-[11px] text-ink-3">
-              or{' '}
-              <button
-                type="button"
-                onClick={() => inputRef.current?.click()}
-                className="font-medium text-brand-soft underline-offset-2 hover:underline"
-              >
-                browse files
-              </button>{' '}
-              from your computer
-            </p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
-              {['PDF', 'DOCX', 'TXT', 'Scanned PDF'].map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-md border border-line bg-app/60 px-1.5 py-0.5 text-[10px] text-ink-3"
-                >
-                  {tag}
-                </span>
-              ))}
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-brand/30 bg-brand/12 text-brand-soft shadow-[0_16px_40px_-22px_rgba(196,39,89,1)]">
+              <FileUp className="h-5 w-5" />
             </div>
-            <p className="mt-3 text-[10px] text-ink-3">Up to 80 MB · processed on this device</p>
+            <p className="text-sm font-medium text-ink">Drop a file, or browse</p>
+            <button
+              type="button"
+              onClick={() => inputRef.current?.click()}
+              className="mt-3 rounded-xl bg-brand px-4 py-2 text-[11px] font-semibold text-white transition-colors hover:bg-brand-2"
+            >
+              Choose file
+            </button>
+            <p className="mt-3 text-[10px] text-ink-3">PDF · DOCX · TXT · up to 80 MB</p>
           </>
         )}
       </div>
 
-      {doc && (
-        <Card
-          title="Current document"
-          subtitle={`Added ${formatDate(doc.addedAt)}`}
-          action={
-            <div className="flex items-center gap-1.5">
-              <Button size="sm" onClick={() => setPreviewOpen(true)}>
-                <Eye className="h-3.5 w-3.5" />
-                Preview
-              </Button>
-              <Button size="sm" variant="ghost" onClick={reExtract} title="Run extraction again on the stored text">
-                <RefreshCw className="h-3.5 w-3.5" />
-                Re-extract
-              </Button>
-            </div>
-          }
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={() => setPasteOpen(true)}
+          className="flex items-center gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-left transition-colors hover:border-brand/35"
         >
-          <div className="p-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <FileText className="h-4 w-4 text-brand-soft" />
-              <p className="min-w-0 flex-1 truncate text-sm font-medium text-ink">{doc.name}</p>
-              <Badge tone="neutral">{doc.kind.toUpperCase()}</Badge>
-              {doc.pages ? <Badge tone="neutral">{doc.pages} pages</Badge> : null}
-              {doc.usedOcr && (
-                <Badge tone="amber">
-                  <ScanText className="h-3 w-3" /> OCR
-                </Badge>
-              )}
-            </div>
+          <ClipboardPaste className="h-4 w-4 flex-none text-brand-soft" />
+          <span className="min-w-0">
+            <span className="block text-[11px] font-medium text-ink">Paste text</span>
+            <span className="block text-[10px] text-ink-3">From any source</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => doc && setPreviewOpen(true)}
+          disabled={!doc}
+          className="flex items-center gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-left transition-colors hover:border-brand/35 disabled:opacity-40"
+        >
+          <Eye className="h-4 w-4 flex-none text-brand-soft" />
+          <span className="min-w-0">
+            <span className="block text-[11px] font-medium text-ink">Preview source</span>
+            <span className="block text-[10px] text-ink-3">Pages and text</span>
+          </span>
+        </button>
+      </div>
 
-            <dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {[
-                { label: 'File size', value: formatBytes(doc.size) },
-                { label: 'Questions found', value: `${session?.questions.length ?? 0}` },
-                { label: 'Selected', value: `${progress.total}` },
-                { label: 'Answered', value: `${progress.completed}` },
-              ].map((item) => (
-                <div key={item.label} className="rounded-xl border border-line bg-app/40 px-3 py-2">
-                  <dt className="text-[10px] uppercase tracking-wider text-ink-3">{item.label}</dt>
-                  <dd className="mt-0.5 font-mono text-sm text-ink">{item.value}</dd>
-                </div>
-              ))}
-            </dl>
-
-            <div className="mt-4 flex flex-wrap gap-2">
-              <Button size="sm" variant="primary" onClick={() => setView('questions')}>
-                Review extracted questions
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Button>
-              <Button size="sm" variant="secondary" onClick={() => setView('queue')}>
-                Go to queue
-              </Button>
-            </div>
+      {doc && (
+        <section className="rounded-2xl border border-line bg-surface p-3.5">
+          <div className="flex items-center gap-2">
+            <FileText className="h-4 w-4 flex-none text-brand-soft" />
+            <p className="min-w-0 flex-1 truncate text-xs font-medium text-ink" title={doc.name}>
+              {doc.name}
+            </p>
+            <Badge tone="neutral">{doc.kind.toUpperCase()}</Badge>
+            {doc.pages ? <Badge tone="neutral">{doc.pages}p</Badge> : null}
+            {doc.usedOcr && (
+              <Badge tone="amber">
+                <ScanText className="h-3 w-3" /> OCR
+              </Badge>
+            )}
           </div>
-        </Card>
+
+          <dl className="mt-3 grid grid-cols-3 gap-2">
+            {[
+              { label: 'Questions', value: `${questionCount}` },
+              { label: 'Selected', value: `${progress.total}` },
+              { label: 'Answered', value: `${progress.completed}` },
+            ].map((item) => (
+              <div key={item.label} className="rounded-xl border border-line bg-app px-2.5 py-2">
+                <dt className="text-[10px] text-ink-3">{item.label}</dt>
+                <dd className="mt-0.5 font-mono text-sm text-ink">{item.value}</dd>
+              </div>
+            ))}
+          </dl>
+
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="primary" onClick={() => setView('questions')}>
+              Review questions
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setView('queue')}>
+              Open run
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={reExtract}
+              loading={state.extracting}
+              title="Extract again from the stored text"
+              className="ml-auto"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Re-extract
+            </Button>
+          </div>
+          <p className="mt-2 text-[10px] text-ink-3">
+            {formatBytes(doc.size)} · processed on this device
+          </p>
+        </section>
       )}
 
-      <Card
-        title="Paste text instead"
-        subtitle="Paste a question paper, question bank or notes — answers will still be stripped out."
-        action={
-          <Button size="sm" variant="ghost" onClick={() => setPasteOpen((value) => !value)}>
-            <ClipboardPaste className="h-3.5 w-3.5" />
-            {pasteOpen ? 'Hide' : 'Open'}
-          </Button>
+      <p className="flex items-center justify-center gap-1.5 text-[10px] text-ink-3">
+        <ShieldCheck className="h-3 w-3" />
+        Files stay in your browser. Only the active question reaches ChatGPT.
+      </p>
+
+      <Modal
+        open={pasteOpen}
+        onClose={() => setPasteOpen(false)}
+        title="Paste text"
+        description="Answers in the pasted text are removed."
+        width="max-w-xl"
+        footer={
+          <>
+            <Button size="sm" onClick={() => setPasteOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={!paste.trim()}
+              onClick={async () => {
+                await importText(paste)
+                setPaste('')
+                setPasteOpen(false)
+              }}
+            >
+              Extract
+            </Button>
+          </>
         }
       >
-        {pasteOpen && (
-          <div className="space-y-3 p-4 animate-fade-in">
-            <Textarea
-              rows={8}
-              value={paste}
-              onChange={(event) => setPaste(event.target.value)}
-              placeholder={`Q1. What is Cloud Computing?\nAnswer: Cloud computing is …\n\nQ2. Explain the NIST Cloud Computing Model.\nAnswer: …`}
-              aria-label="Pasted document text"
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[10px] text-ink-3">
-                {paste.trim() ? `${paste.trim().split(/\s+/).length} words` : 'Nothing pasted yet'}
-              </p>
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={!paste.trim()}
-                onClick={async () => {
-                  await importText(paste)
-                  setPaste('')
-                  setPasteOpen(false)
-                }}
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                Extract questions
-              </Button>
-            </div>
-          </div>
-        )}
-      </Card>
-
-      <div className="grid gap-3 sm:grid-cols-3">
-        {[
-          {
-            icon: <ScanText className="h-4 w-4" />,
-            title: 'Structure aware',
-            text: 'Numbered, lettered, roman and Bengali papers are recognised, including multi-part questions.',
-          },
-          {
-            icon: <ShieldCheck className="h-4 w-4" />,
-            title: 'Private by default',
-            text: 'Parsing, OCR and storage happen in your browser. Only the question you start reaches ChatGPT, through the extension.',
-          },
-          {
-            icon: <Sparkles className="h-4 w-4" />,
-            title: 'Answers removed',
-            text: 'Answer blocks, keys, marking schemes and page furniture are discarded before review.',
-          },
-        ].map((item) => (
-          <div key={item.title} className="rounded-xl border border-line bg-surface/50 p-3.5">
-            <div className="mb-2 flex h-7 w-7 items-center justify-center rounded-lg border border-line bg-app/60 text-brand-soft">
-              {item.icon}
-            </div>
-            <p className="text-xs font-medium text-ink">{item.title}</p>
-            <p className="mt-1 text-[11px] leading-relaxed text-ink-3">{item.text}</p>
-          </div>
-        ))}
-      </div>
+        <Textarea
+          autoFocus
+          rows={9}
+          value={paste}
+          onChange={(event) => setPaste(event.target.value)}
+          placeholder={'Q1. What is cloud computing?\nAnswer: …'}
+          aria-label="Pasted document text"
+        />
+      </Modal>
 
       <DocumentPreview open={previewOpen} onClose={() => setPreviewOpen(false)} />
     </div>

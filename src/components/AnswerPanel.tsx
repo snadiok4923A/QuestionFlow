@@ -174,8 +174,8 @@ export function AnswerPanel() {
             <div className="mt-2 flex items-center gap-1.5">
               <CopyButton text={question.text} label="Copy question" />
               <Button size="sm" variant="ghost" onClick={() => setShowInstructions((v) => !v)}>
-                <Pencil className="h-3 w-3" />
-                {showInstructions ? 'Hide' : 'Instructions'}
+                <Wand2 className="h-3 w-3" />
+                {showInstructions ? 'Hide prompt' : 'Prompt'}
               </Button>
               <div className="ml-auto flex items-center gap-0.5">
                 <IconButton
@@ -201,12 +201,12 @@ export function AnswerPanel() {
             {showInstructions && (
               <Textarea
                 rows={3}
-                value={question.instructions ?? ''}
+                value={question.prompt ?? question.instructions ?? ''}
                 onChange={(event) =>
-                  updateQuestion(question.id, { instructions: event.target.value })
+                  updateQuestion(question.id, { prompt: event.target.value })
                 }
-                placeholder="Extra instructions for this question only…"
-                aria-label="Question specific instructions"
+                placeholder="Prompt for this question only…"
+                aria-label="Question specific prompt"
                 className="mt-2 text-[11px]"
               />
             )}

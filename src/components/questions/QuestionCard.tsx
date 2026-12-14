@@ -1,0 +1,245 @@
+import { useEffect, useState, type DragEvent } from 'react'
+import {
+  ArrowRight,
+  ArrowUp,
+  ArrowDown,
+  GripVertical,
+  Pencil,
+  Scissors,
+  Star,
+  Trash2,
+  Wand2,
+} from 'lucide-react'
+import { useApp } from '../../store/AppStore'
+import { Badge, IconButton, StatusBadge, Textarea } from '../ui'
+import { cn } from '../../lib/utils'
+import { answerFormatLabel, type Question } from '../../types'
+
+/**
+ * One question row. Compact by default; grouped questions use the dense variant
+ * so a group stays readable without repeating every control.
+ */
+export function QuestionCard({
+  question,
+  index,
+  isActive,
+  dense = false,
+  isDragging = false,
+  isOver = false,
+  onDragStart,
+  onDragOver,
+  onDragEnd,
+  onDrop,
+  onMove,
+  onOpen,
+  onPrompt,
+  onSplit,
+  canMerge,
+  onMerge,
+}: {
+  question: Question
+  index: number
+  isActive?: boolean
+  dense?: boolean
+  isDragging?: boolean
+  isOver?: boolean
+  onDragStart?: () => void
+  onDragOver?: () => void
+  onDragEnd?: () => void
+  onDrop?: (event: DragEvent<HTMLLIElement>) => void
+  onMove?: (direction: number) => void
+  onOpen?: () => void
+  onPrompt?: () => void
+  onSplit?: () => void
+  canMerge?: boolean
+  onMerge?: () => void
+}) {
+  const { updateQuestion, deleteQuestion, toggleSelect, setReviewFor } = useApp()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(question.text)
+
+  useEffect(() => {
+    if (!editing) setDraft(question.text)
+  }, [question.text, editing])
+
+  const startEdit = () => {
+    setDraft(question.text)
+    setEditing(true)
+  }
+
+  const save = () => {
+    if (draft.trim() && draft.trim() !== question.text) updateQuestion(question.id, { text: draft.trim() })
+    setEditing(false)
+  }
+
+  const format = answerFormatLabel(question.format)
+  const prompt = question.prompt?.trim()
+
+  return (
+    <li
+      draggable={!editing && Boolean(onDragStart)}
+      onDragStart={onDragStart}
+      onDragOver={
+        onDragOver
+          ? (event) => {
+              event.preventDefault()
+              onDragOver()
+            }
+          : undefined
+      }
+      onDragEnd={onDragEnd}
+      onDrop={onDrop}
+      className={cn(
+        'group relative flex gap-2.5 rounded-xl border transition-all duration-150',
+        dense ? 'border-line-soft bg-app/60 p-2.5' : 'border-line bg-surface p-3',
+        isActive ? 'border-brand/50 bg-brand/[0.06]' : 'hover:border-white/15',
+        !question.selected && 'opacity-55',
+        isDragging && 'opacity-40',
+        isOver && 'ring-1 ring-brand/60',
+        question.priority && !isActive && 'border-brand/25',
+        !editing && Boolean(onDragStart) && 'cursor-grab active:cursor-grabbing',
+      )}
+    >
+      <div className="flex flex-none flex-col items-center gap-1.5 pt-0.5">
+        <GripVertical className="h-3.5 w-3.5 text-ink-3/60" aria-hidden="true" />
+        <input
+          type="checkbox"
+          checked={question.selected}
+          onChange={() => toggleSelect(question.id)}
+          aria-label={`Include question ${index + 1} in the queue`}
+          className="h-3.5 w-3.5 cursor-pointer rounded border-line bg-app accent-[var(--color-brand)]"
+        />
+      </div>
+
+      <div className="min-w-0 flex-1">
+        <div className="mb-1 flex flex-wrap items-center gap-1.5">
+          <span className="rounded-md border border-line bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink-2">
+            {question.number ? `Q${question.number}` : `#${index + 1}`}
+          </span>
+          <StatusBadge status={question.status} />
+          {question.marks !== undefined && <Badge tone="brand">{question.marks}m</Badge>}
+          {question.needsReview && (
+            <button
+              type="button"
+              onClick={() => setReviewFor([question.id], false)}
+              title={question.reviewReason ?? 'Review this question'}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300 hover:border-amber-400/60"
+            >
+              Review
+            </button>
+          )}
+          {question.priority && <Badge tone="brand">Priority</Badge>}
+          {question.duplicateOf && <Badge tone="red">Duplicate</Badge>}
+          {format && <Badge tone="neutral">{format}</Badge>}
+        </div>
+
+        {editing ? (
+          <div className="space-y-2">
+            <Textarea
+              autoFocus
+              rows={Math.min(6, Math.max(2, Math.ceil(draft.length / 90)))}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) save()
+                if (event.key === 'Escape') setEditing(false)
+              }}
+              aria-label="Edit question text"
+              className="text-[13px]"
+            />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={save}
+                className="rounded-lg bg-brand px-2.5 py-1 text-[11px] font-medium text-white hover:bg-brand-2"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditing(false)}
+                className="rounded-lg px-2.5 py-1 text-[11px] text-ink-3 hover:text-ink"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p
+            className="cursor-text text-[13px] leading-relaxed text-ink"
+            onDoubleClick={startEdit}
+            title="Double-click to edit"
+          >
+            {question.text}
+          </p>
+        )}
+
+        {prompt && !editing && (
+          <p className="mt-1.5 line-clamp-1 text-[11px] text-brand-soft/80" title={prompt}>
+            {prompt}
+          </p>
+        )}
+        {question.reviewReason && !editing && !question.needsReview && (
+          <p className="mt-1 text-[10px] text-ink-3">{question.reviewReason}</p>
+        )}
+        {question.answer && !editing && (
+          <p className="mt-1 text-[10px] text-emerald-300/70">
+            Answer saved · {question.answer.trim().split(/\s+/).length} words
+          </p>
+        )}
+      </div>
+
+      <div className="flex flex-none flex-col items-end gap-0.5">
+        <div className="flex items-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
+          <IconButton
+            label={question.priority ? 'Remove priority' : 'Mark as priority'}
+            onClick={() => updateQuestion(question.id, { priority: !question.priority })}
+            className={question.priority ? 'text-brand-soft opacity-100' : ''}
+          >
+            <Star className="h-3.5 w-3.5" fill={question.priority ? 'currentColor' : 'none'} />
+          </IconButton>
+          <IconButton label="Add a prompt" onClick={onPrompt} className={prompt ? 'text-brand-soft' : ''}>
+            <Wand2 className="h-3.5 w-3.5" />
+          </IconButton>
+          <IconButton label="Edit question" onClick={startEdit}>
+            <Pencil className="h-3.5 w-3.5" />
+          </IconButton>
+          {onOpen && (
+            <IconButton label="Open in ChatGPT panel" onClick={onOpen}>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </IconButton>
+          )}
+        </div>
+        <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+          {onMove && (
+            <>
+              <IconButton label="Move up" onClick={() => onMove(-1)}>
+                <ArrowUp className="h-3 w-3" />
+              </IconButton>
+              <IconButton label="Move down" onClick={() => onMove(1)}>
+                <ArrowDown className="h-3 w-3" />
+              </IconButton>
+            </>
+          )}
+          {onSplit && (
+            <IconButton label="Split question" onClick={onSplit}>
+              <Scissors className="h-3 w-3" />
+            </IconButton>
+          )}
+          {onMerge && (
+            <IconButton label="Merge with next" onClick={onMerge} disabled={!canMerge}>
+              <Pencil className="h-3 w-3" />
+            </IconButton>
+          )}
+          <IconButton
+            label="Delete question"
+            onClick={() => deleteQuestion(question.id)}
+            className="hover:text-brand-soft"
+          >
+            <Trash2 className="h-3 w-3" />
+          </IconButton>
+        </div>
+      </div>
+    </li>
+  )
+}

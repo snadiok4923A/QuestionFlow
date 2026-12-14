@@ -1,4 +1,11 @@
-import type { AnswerLength, InstructionConfig, Question } from '../types'
+import type {
+  AnswerFormat,
+  AnswerLength,
+  InstructionConfig,
+  Question,
+  QuestionGroup,
+} from '../types'
+import { answerFormatInstruction, GROUP_ANSWER_MODES } from '../types'
 
 const LENGTH_GUIDE: Record<AnswerLength, string> = {
   short: 'Keep each answer to roughly 60–120 words unless the question demands more.',
@@ -55,14 +62,67 @@ export function buildInstructionText(config: InstructionConfig): string {
   return parts.join('\n')
 }
 
+/** The question's own prompt wins over the group prompt; the format preset is a hint. */
+export function resolveQuestionPrompt(
+  question: Question,
+  group?: QuestionGroup,
+): string | undefined {
+  const own = (question.prompt ?? question.instructions ?? '').trim()
+  if (own) return own
+  const shared = (group?.prompt ?? '').trim()
+  return shared || undefined
+}
+
+export function resolveQuestionFormat(
+  question: Question,
+  group?: QuestionGroup,
+): AnswerFormat | undefined {
+  return question.format ?? group?.format
+}
+
 /**
  * The plain-text prompt written into the ChatGPT composer: global instructions,
- * the question's marks and any per-question instructions, then the question.
+ * the marks and format, the question's own prompt (or the group prompt), then the
+ * question.
  */
-export function buildQuestionPrompt(question: Question, config: InstructionConfig): string {
+export function buildQuestionPrompt(
+  question: Question,
+  config: InstructionConfig,
+  group?: QuestionGroup,
+): string {
   const lines = [buildInstructionText(config), '']
   if (question.marks) lines.push(`This question carries ${question.marks} marks.`, '')
-  if (question.instructions?.trim()) lines.push(question.instructions.trim(), '')
+  const format = answerFormatInstruction(resolveQuestionFormat(question, group))
+  if (format) lines.push(format, '')
+  const own = resolveQuestionPrompt(question, group)
+  if (own) lines.push(own, '')
   lines.push('Question:', question.text)
   return lines.join('\n')
+}
+
+/**
+ * One submission for a whole group. The group prompt and mode apply to every
+ * question in it; a question's own prompt still overrides the shared one.
+ */
+export function buildGroupPrompt(
+  group: QuestionGroup,
+  questions: Question[],
+  config: InstructionConfig,
+): string {
+  const lines = [buildInstructionText(config), '']
+  const mode = GROUP_ANSWER_MODES.find((item) => item.id === group.answerMode) ?? GROUP_ANSWER_MODES[0]
+  lines.push(`This is one group of ${questions.length} questions, titled "${group.name}".`, mode.instruction, '')
+  const format = answerFormatInstruction(group.format)
+  if (format) lines.push(format, '')
+  if (group.prompt?.trim()) lines.push(`Group instructions: ${group.prompt.trim()}`, '')
+  lines.push('Answer every question in this group. Keep the order and the numbering.', '')
+  questions.forEach((question, index) => {
+    const label = question.number ? `Q${question.number}` : `Question ${index + 1}`
+    const marks = question.marks ? ` (${question.marks} marks)` : ''
+    lines.push(`${label}${marks}: ${question.text}`)
+    const own = (question.prompt ?? question.instructions ?? '').trim()
+    if (own) lines.push(`Format for this question: ${own}`)
+    lines.push('')
+  })
+  return lines.join('\n').trimEnd()
 }

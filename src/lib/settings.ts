@@ -21,6 +21,7 @@ export function saveSettings(settings: AppSettings): void {
   }
 }
 
-export function applyTheme(theme: AppSettings['theme']): void {
-  document.documentElement.dataset.theme = theme
+/** The interface is dark only; the stored preference is kept for compatibility. */
+export function applyTheme(_theme: AppSettings['theme']): void {
+  document.documentElement.dataset.theme = 'dark'
 }

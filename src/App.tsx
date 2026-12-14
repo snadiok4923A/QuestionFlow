@@ -21,13 +21,13 @@ export default function App() {
 
   if (!state.ready) {
     return (
-      <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-app">
-        <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-brand/30 bg-brand/15">
-          <ListChecks className="h-5 w-5 animate-pulse-soft text-brand-soft" />
+      <div className="flex h-dvh w-full flex-col items-center justify-center gap-4 bg-app">
+        <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-2 to-wine shadow-[0_18px_50px_-22px_rgba(196,39,89,1)]">
+          <ListChecks className="h-5 w-5 text-white" />
         </div>
         <p className="flex items-center gap-1.5 text-[11px] text-ink-3">
           <Loader2 className="h-3 w-3 animate-spin" />
-          Loading your workspace…
+          Loading
         </p>
       </div>
     )
@@ -63,8 +63,8 @@ export default function App() {
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar onMenu={() => setMenuOpen(true)} onExport={() => setExportOpen(true)} />
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
-          <main className="min-h-0 min-w-0 flex-1 lg:overflow-y-auto" id="workspace">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto" id="workspace">
             {view}
           </main>
           {showPanel && <AnswerPanel />}

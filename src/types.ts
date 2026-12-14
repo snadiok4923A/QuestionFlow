@@ -14,6 +14,92 @@ export type QuestionStatus =
   | 'skipped'
   | 'failed'
 
+/** Answer format presets that can be attached to a question or a group. */
+export type AnswerFormat =
+  | 'mark1'
+  | 'mark2'
+  | 'mark5'
+  | 'mark10'
+  | 'short-note'
+  | 'long-answer'
+  | 'bullets'
+  | 'definition-first'
+  | 'exam'
+  | 'concise'
+  | 'simple-english'
+
+export const ANSWER_FORMATS: Array<{
+  id: AnswerFormat
+  label: string
+  instruction: string
+}> = [
+  { id: 'mark1', label: '1 mark', instruction: 'Answer as a 1-mark question: one or two sentences only.' },
+  { id: 'mark2', label: '2 marks', instruction: 'Answer as a 2-mark question: a short paragraph of two or three sentences.' },
+  { id: 'mark5', label: '5 marks', instruction: 'Answer as a 5-mark question: a short structured answer with the main points.' },
+  { id: 'mark10', label: '10 marks', instruction: 'Answer as a 10-mark question: a full structured answer with headings and sub-points.' },
+  { id: 'short-note', label: 'Short note', instruction: 'Write a short note: a compact definition followed by the key points.' },
+  { id: 'long-answer', label: 'Long answer', instruction: 'Write a long, thorough answer with structure, sections and examples.' },
+  { id: 'bullets', label: 'Bullet points', instruction: 'Answer mainly with bullet points and short leading phrases.' },
+  { id: 'definition-first', label: 'Definition first', instruction: 'Start with a one-line definition, then explain it in the following lines.' },
+  { id: 'exam', label: 'Exam style', instruction: 'Write the answer the way a good exam script should look: direct, structured, no filler.' },
+  { id: 'concise', label: 'Very concise', instruction: 'Be as concise as possible without losing essential information.' },
+  { id: 'simple-english', label: 'Simple English', instruction: 'Use simple, plain English and short sentences.' },
+]
+
+export function answerFormatInstruction(format?: AnswerFormat): string | undefined {
+  if (!format) return undefined
+  return ANSWER_FORMATS.find((item) => item.id === format)?.instruction
+}
+
+export function answerFormatLabel(format?: AnswerFormat): string | undefined {
+  if (!format) return undefined
+  return ANSWER_FORMATS.find((item) => item.id === format)?.label
+}
+
+/** How a group of questions is answered inside one ChatGPT submission. */
+export type GroupAnswerMode = 'separate' | 'combined' | 'short-exam' | 'long-exam'
+
+export const GROUP_ANSWER_MODES: Array<{
+  id: GroupAnswerMode
+  label: string
+  hint: string
+  instruction: string
+}> = [
+  {
+    id: 'separate',
+    label: 'Separate',
+    hint: 'Each question answered one after another',
+    instruction: 'Answer each question separately, in the same order, with a clear heading for each one.',
+  },
+  {
+    id: 'combined',
+    label: 'Combined note',
+    hint: 'One merged note or form',
+    instruction: 'Answer all the questions together as one combined note, with a heading for each part.',
+  },
+  {
+    id: 'short-exam',
+    label: 'Short exam',
+    hint: 'Tight exam-style answers',
+    instruction: 'Answer all the questions in short exam style: direct points, no long introductions.',
+  },
+  {
+    id: 'long-exam',
+    label: 'Long exam',
+    hint: 'Full exam-style answers',
+    instruction: 'Answer all the questions in full exam style, with structure and enough detail for high marks.',
+  },
+]
+
+export interface QuestionGroup {
+  id: string
+  name: string
+  /** Shared prompt for every question in the group. */
+  prompt?: string
+  format?: AnswerFormat
+  answerMode: GroupAnswerMode
+}
+
 export type DocKind = 'pdf' | 'docx' | 'txt' | 'text'
 
 export interface PageLine {
@@ -78,12 +164,21 @@ export interface Question {
   selected: boolean
   answer: string
   error?: string
+  /** Question-specific instructions (legacy field, still read). */
   instructions?: string
+  /** Question-specific prompt. Overrides the group prompt. */
+  prompt?: string
+  /** Answer format preset for this question only. */
+  format?: AnswerFormat
+  /** Group membership, when the question is answered with other questions. */
+  groupId?: string
   confidence: number
   needsReview?: boolean
   reviewReason?: string
   subCount?: number
   duplicateOf?: string
+  /** The user marked this question as important. */
+  priority?: boolean
   edited?: boolean
   answeredAt?: string
   updatedAt?: string
@@ -115,6 +210,7 @@ export interface Session {
   updatedAt: string
   doc?: DocInfo
   questions: Question[]
+  groups?: QuestionGroup[]
   instructions: InstructionConfig
   activeQuestionId?: string
   /** Id of the question last inserted into the ChatGPT composer. */

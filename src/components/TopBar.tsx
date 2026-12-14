@@ -1,13 +1,5 @@
 import { useEffect, useState } from 'react'
-import {
-  Check,
-  Download,
-  Menu,
-  Moon,
-  Pencil,
-  Sun,
-  Wand2,
-} from 'lucide-react'
+import { Check, Download, Menu, Pencil, Wand2 } from 'lucide-react'
 import { useApp } from '../store/AppStore'
 import { Badge, Button, IconButton } from './ui'
 import { ExtensionBadge } from './ExtensionStatus'
@@ -19,7 +11,7 @@ export function TopBar({
   onMenu: () => void
   onExport: () => void
 }) {
-  const { state, session, renameSession, updateSettings, setView } = useApp()
+  const { session, renameSession, setView } = useApp()
   const [editing, setEditing] = useState(false)
   const [name, setName] = useState(session?.name ?? '')
 
@@ -34,7 +26,7 @@ export function TopBar({
   }
 
   return (
-    <header className="z-20 flex h-14 flex-none items-center justify-between gap-3 border-b border-line bg-surface/80 px-3 backdrop-blur-md sm:px-5">
+    <header className="z-20 flex h-14 flex-none items-center justify-between gap-3 border-b border-line bg-[#070707]/90 px-3 backdrop-blur-md sm:px-5">
       <div className="flex min-w-0 items-center gap-2.5">
         <button
           type="button"
@@ -60,7 +52,7 @@ export function TopBar({
                   setEditing(false)
                 }
               }}
-              className="w-48 rounded-lg border border-brand/50 bg-app px-2 py-1 text-xs text-ink outline-none"
+              className="w-44 rounded-lg border border-brand/50 bg-app px-2 py-1 text-xs text-ink outline-none"
             />
             <IconButton label="Save session name" onClick={commit}>
               <Check className="h-3.5 w-3.5" />
@@ -70,7 +62,7 @@ export function TopBar({
           <button
             type="button"
             onClick={() => session && setEditing(true)}
-            className="group flex min-w-0 items-center gap-2 rounded-lg px-1.5 py-1 text-left hover:bg-elevated"
+            className="group flex min-w-0 items-center gap-2 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-elevated"
             title="Rename session"
           >
             <span className="max-w-[9rem] truncate text-xs font-medium text-ink sm:max-w-xs">
@@ -83,7 +75,7 @@ export function TopBar({
         {session?.doc && (
           <>
             <span className="hidden h-4 w-px bg-line sm:block" />
-            <span className="hidden max-w-[14rem] truncate text-[11px] text-ink-3 sm:block" title={session.doc.name}>
+            <span className="hidden max-w-[12rem] truncate text-[11px] text-ink-3 sm:block" title={session.doc.name}>
               {session.doc.name}
             </span>
             {session.doc.usedOcr && (
@@ -100,29 +92,15 @@ export function TopBar({
           <ExtensionBadge />
         </div>
 
-        <IconButton
-          label={state.settings.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-          onClick={() =>
-            updateSettings({ theme: state.settings.theme === 'dark' ? 'light' : 'dark' })
-          }
-          className="border border-line bg-app/60"
-        >
-          {state.settings.theme === 'dark' ? (
-            <Sun className="h-3.5 w-3.5 text-amber-400" />
-          ) : (
-            <Moon className="h-3.5 w-3.5 text-indigo-500" />
-          )}
-        </IconButton>
-
         <Button
-          variant="secondary"
+          variant="ghost"
           size="sm"
           onClick={() => setView('settings')}
           className="hidden sm:inline-flex"
           title="Answer instructions"
         >
           <Wand2 className="h-3.5 w-3.5 text-brand-soft" />
-          Instructions
+          <span className="hidden md:inline">Instructions</span>
         </Button>
 
         <Button
@@ -138,4 +116,3 @@ export function TopBar({
     </header>
   )
 }
-
