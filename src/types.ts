@@ -91,6 +91,18 @@ export const GROUP_ANSWER_MODES: Array<{
   },
 ]
 
+/**
+ * An instruction boundary in the question list. It is not a question: it has no
+ * status, no answer and no queue position. It applies to every question below
+ * it until another block replaces it.
+ */
+export interface PromptBlock {
+  id: string
+  text: string
+  /** Id of the question the block follows. null means before the first question. */
+  afterId: string | null
+}
+
 export interface QuestionGroup {
   id: string
   name: string
@@ -211,6 +223,8 @@ export interface Session {
   doc?: DocInfo
   questions: Question[]
   groups?: QuestionGroup[]
+  /** Sequential instructions, in list order. Never part of the queue. */
+  promptBlocks?: PromptBlock[]
   instructions: InstructionConfig
   activeQuestionId?: string
   /** Id of the question last inserted into the ChatGPT composer. */

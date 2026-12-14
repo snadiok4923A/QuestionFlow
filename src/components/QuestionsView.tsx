@@ -1,11 +1,12 @@
 import {
-  useCallback,
+  Fragment,
   useEffect,
   useMemo,
   useRef,
   useState,
   type DragEvent,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
 } from 'react'
 import {
   ArrowRight,
@@ -13,23 +14,29 @@ import {
   Copy,
   Eye,
   FileText,
+  Filter as FilterIcon,
   Layers,
   ListChecks,
   Plus,
   RefreshCw,
   Scissors,
   Search,
+  Trash2,
   Upload,
+  Wand2,
+  X,
 } from 'lucide-react'
 import { useApp } from '../store/AppStore'
 import { cn } from '../lib/utils'
 import { Button, Card, Chip, EmptyState, Input, Modal, Textarea } from './ui'
 import { QuestionCard } from './questions/QuestionCard'
 import { GroupCard } from './questions/GroupCard'
-import { ActionBar } from './questions/ActionBar'
+import { PromptBlockCard, PromptSlot } from './questions/PromptBlock'
 import { FormatPicker, PromptEditor } from './questions/PromptEditor'
 import { DocumentPreview } from './DocumentPreview'
-import type { AnswerFormat, Question, QuestionGroup } from '../types'
+import { edgeScrollSpeed, rectFromPoints, selectInRect, type Rect } from '../lib/marquee'
+import { orderPromptBlocks } from '../lib/promptBlocks'
+import type { AnswerFormat, PromptBlock, Question, QuestionGroup } from '../types'
 
 type Filter = 'all' | 'selected' | 'review' | 'duplicates' | 'unanswered'
 
@@ -40,19 +47,93 @@ const FILTERS: Array<{ id: Filter; label: string }> = [
   { id: 'duplicates', label: 'Duplicates' },
 ]
 
+/** The three exclusive interaction modes of this page. */
+type Mode = 'normal' | 'group' | 'prompt'
+
 type PromptTarget =
   | { kind: 'question'; question: Question }
   | { kind: 'group'; group: QuestionGroup }
   | { kind: 'bulk'; ids: string[] }
 
+interface DragState {
+  mode: 'group' | 'normal'
+  startX: number
+  startY: number
+  lastX: number
+  lastY: number
+  base: Set<string>
+  applied: Set<string>
+  moved: boolean
+  startId?: string
+  frame: number | null
+}
+
+/** The nearest ancestor that really scrolls, so edge scrolling moves the list. */
+function findScroller(node: HTMLElement | null): HTMLElement | null {
+  let current = node?.parentElement ?? null
+  while (current) {
+    const style = getComputedStyle(current)
+    if (/(auto|scroll)/.test(style.overflowY) && current.scrollHeight > current.clientHeight + 4) {
+      return current
+    }
+    current = current.parentElement
+  }
+  return null
+}
+
+function sameSet(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false
+  for (const item of a) if (!b.has(item)) return false
+  return true
+}
+
+function ToolButton({
+  icon,
+  label,
+  onClick,
+  active = false,
+  disabled = false,
+  danger = false,
+  title,
+}: {
+  icon: ReactNode
+  label: string
+  onClick: () => void
+  active?: boolean
+  disabled?: boolean
+  danger?: boolean
+  title?: string
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={title ?? label}
+      aria-pressed={active}
+      className={cn(
+        'flex w-full cursor-pointer flex-col items-center gap-1 rounded-lg px-0.5 py-1.5 text-[9px] leading-none transition-colors duration-150',
+        'disabled:pointer-events-none disabled:opacity-30',
+        active ? 'bg-brand/15 text-brand-soft' : 'text-ink-3 hover:bg-elevated hover:text-ink',
+        danger && !active && 'hover:text-brand-soft',
+      )}
+    >
+      {icon}
+      <span className="tracking-tight">{label}</span>
+    </button>
+  )
+}
+
 export function QuestionsView() {
   const {
     session,
     groups,
+    promptBlocks,
     setView,
     addQuestion,
     deleteSelected,
     selectAll,
+    setSelected,
     reorderQuestions,
     splitQuestion,
     mergeWithNext,
@@ -63,6 +144,10 @@ export function QuestionsView() {
     createGroup,
     updateGroup,
     deleteGroup,
+    addPromptBlock,
+    updatePromptBlock,
+    deletePromptBlock,
+    movePromptBlock,
     setPromptFor,
     setFormatFor,
     setReviewFor,
@@ -71,6 +156,7 @@ export function QuestionsView() {
 
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
+  const [panel, setPanel] = useState<'search' | 'filter' | null>(null)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [overIndex, setOverIndex] = useState<number | null>(null)
   const [splitTarget, setSplitTarget] = useState<Question | null>(null)
@@ -85,15 +171,14 @@ export function QuestionsView() {
 
   const questions = session?.questions ?? []
 
+  const [mode, setMode] = useState<Mode>('normal')
   /* Temporary group selection. It never touches the queue's own selection. */
-  const [groupMode, setGroupMode] = useState(false)
   const [picked, setPicked] = useState<Set<string>>(() => new Set())
-  const anchorRef = useRef<string | null>(null)
-  const baseRef = useRef<Set<string>>(new Set())
-  const draggingRef = useRef(false)
-  const pointerRef = useRef({ x: 0, y: 0 })
-  const rafRef = useRef<number | null>(null)
+  const [marquee, setMarquee] = useState<Rect | null>(null)
+
   const listRef = useRef<HTMLOListElement | null>(null)
+  const dragRef = useRef<DragState | null>(null)
+  const modeRef = useRef<Mode>('normal')
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -119,29 +204,239 @@ export function QuestionsView() {
   const duplicateCount = questions.filter((q) => q.duplicateOf).length
   const reviewCount = selected.filter((q) => q.needsReview).length
   const allFilteredSelected = filtered.length > 0 && filtered.every((q) => q.selected)
+  const inGroup = mode === 'group'
+  const inPrompt = mode === 'prompt'
 
-  const exitGroupMode = useCallback(() => {
-    draggingRef.current = false
-    anchorRef.current = null
-    baseRef.current = new Set()
-    setPicked(new Set())
-    setGroupMode(false)
-  }, [])
-
-  useEffect(() => {
-    if (!groupMode) return
-    const onMove = (event: MouseEvent) => {
-      pointerRef.current = { x: event.clientX, y: event.clientY }
+  /** Rows in list order. Prompt blocks are instructions, so they are not rows. */
+  const blocks = useMemo(() => {
+    const position = new Map(filtered.map((question, index) => [question.id, index]))
+    const list: Array<
+      | { kind: 'group'; group: QuestionGroup; members: Question[]; end: number }
+      | { kind: 'single'; question: Question; end: number }
+    > = []
+    const seen = new Set<string>()
+    for (const question of filtered) {
+      if (question.groupId && !seen.has(question.groupId)) {
+        const group = groups.find((item) => item.id === question.groupId)
+        if (group) {
+          seen.add(group.id)
+          const members = questions.filter((item) => item.groupId === group.id)
+          const ends = members
+            .map((item) => position.get(item.id))
+            .filter((index): index is number => index !== undefined)
+          list.push({
+            kind: 'group',
+            group,
+            members,
+            end: ends.length ? Math.max(...ends) : position.get(question.id) ?? 0,
+          })
+          continue
+        }
+      }
+      if (question.groupId && seen.has(question.groupId)) continue
+      list.push({
+        kind: 'single',
+        question,
+        end: position.get(question.id) ?? list.length,
+      })
     }
-    const onUp = () => {
-      draggingRef.current = false
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current)
-        rafRef.current = null
+    return list
+  }, [filtered, questions, groups])
+
+  /** Which visible slot each prompt block belongs to: index in `filtered`, or -1. */
+  const blockSlots = useMemo(() => {
+    const position = new Map(filtered.map((question, index) => [question.id, index]))
+    const slots = new Map<number, PromptBlock[]>()
+    for (const { block, anchor } of orderPromptBlocks(questions, promptBlocks)) {
+      let at = -1
+      for (let i = Math.min(anchor, questions.length - 1); i >= 0; i -= 1) {
+        const index = position.get(questions[i].id)
+        if (index !== undefined) {
+          at = index
+          break
+        }
+      }
+      const rows = slots.get(at) ?? []
+      rows.push(block)
+      slots.set(at, rows)
+    }
+    return slots
+  }, [questions, filtered, promptBlocks])
+
+  const exitMode = () => {
+    cancelMarquee()
+    setPicked(new Set())
+    setPanel(null)
+    setMode('normal')
+  }
+
+  const startGroupMode = () => {
+    cancelMarquee()
+    setPicked(new Set())
+    setPanel(null)
+    setMode('group')
+  }
+
+  const startPromptMode = () => {
+    cancelMarquee()
+    setPicked(new Set())
+    setPanel(null)
+    setMode('prompt')
+  }
+
+  const finishGroup = () => {
+    const ids = questions.filter((q) => picked.has(q.id) && !q.groupId).map((q) => q.id)
+    if (ids.length < 2) return
+    exitMode()
+    createGroup(ids)
+  }
+
+  /* --------------------------------------------------------- marquee drag */
+
+  /** Recomputes the box and the cards it touches. Runs at once on every move. */
+  const applyMarquee = () => {
+    const drag = dragRef.current
+    if (!drag) return
+    const list = listRef.current
+    const rect = rectFromPoints(drag.startX, drag.startY, drag.lastX, drag.lastY)
+    if (rect.width > 3 || rect.height > 3) drag.moved = true
+    if (!drag.moved) return
+    setMarquee(rect)
+    const boxes = Array.from(list?.querySelectorAll<HTMLElement>('[data-qf-qid]') ?? [])
+      .map((element) => ({ id: element.dataset.qfQid ?? '', rect: element.getBoundingClientRect() }))
+      .filter((box) => box.id)
+    const ids = selectInRect(boxes, rect)
+    if (drag.mode === 'group') {
+      const next = new Set(drag.base)
+      // A grouped question is already in a group, so it stays out of a new one.
+      for (const id of ids) {
+        if (!questions.find((question) => question.id === id)?.groupId) next.add(id)
+      }
+      setPicked((previous) => (sameSet(previous, next) ? previous : next))
+    } else {
+      const fresh = ids.filter((id) => !drag.applied.has(id))
+      if (fresh.length) {
+        for (const id of fresh) drag.applied.add(id)
+        setSelected(fresh, true)
       }
     }
+  }
+  const applyRef = useRef(applyMarquee)
+  applyRef.current = applyMarquee
+
+  /** Keeps scrolling and reselecting while the pointer rests near an edge. */
+  const runFrame = () => {
+    const drag = dragRef.current
+    if (!drag) return
+    const scroller = findScroller(listRef.current)
+    const bounds = scroller?.getBoundingClientRect()
+    const speed = edgeScrollSpeed(drag.lastY, bounds?.top ?? 0, bounds?.bottom ?? window.innerHeight)
+    if (speed !== 0) {
+      const target: HTMLElement | Window = scroller ?? window
+      target.scrollBy({ top: speed, behavior: 'auto' })
+    }
+    applyRef.current()
+    drag.frame = requestAnimationFrame(() => frameRef.current())
+  }
+  const frameRef = useRef(runFrame)
+  frameRef.current = runFrame
+
+  const startMarquee = (event: ReactMouseEvent<HTMLOListElement>) => {
+    if (event.button !== 0) return
+    const cell = (event.target as HTMLElement).closest('[data-qf-qid]') as HTMLElement | null
+    const id = cell?.dataset.qfQid
+
+    if (!event.shiftKey) {
+      // In Group Mode a plain click only selects or deselects the card.
+      if (!inGroup || !id) return
+      event.preventDefault()
+      setPicked((previous) => {
+        const next = new Set(previous)
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+        return next
+      })
+      return
+    }
+
+    event.preventDefault()
+    if (dragRef.current) cancelMarquee()
+    const base =
+      mode === 'group'
+        ? new Set(picked)
+        : new Set(questions.filter((question) => question.selected).map((question) => question.id))
+    dragRef.current = {
+      mode: mode === 'group' ? 'group' : 'normal',
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      base,
+      applied: new Set(),
+      moved: false,
+      startId: id,
+      frame: null,
+    }
+    document.body.style.userSelect = 'none'
+    dragRef.current.frame = requestAnimationFrame(() => frameRef.current())
+  }
+
+  const togglePicked = (id: string) => {
+    setPicked((previous) => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const endMarquee = () => {
+    const drag = dragRef.current
+    dragRef.current = null
+    setMarquee(null)
+    document.body.style.userSelect = ''
+    if (!drag) return
+    if (drag.frame !== null) cancelAnimationFrame(drag.frame)
+    // A shift-click without movement selects or deselects the one card.
+    if (drag.moved || !drag.startId) return
+    if (drag.mode === 'group') togglePicked(drag.startId)
+    else setSelected([drag.startId], !questions.find((q) => q.id === drag.startId)?.selected)
+  }
+
+  const cancelMarquee = () => {
+    const drag = dragRef.current
+    dragRef.current = null
+    setMarquee(null)
+    document.body.style.userSelect = ''
+    if (!drag) return
+    if (drag.frame !== null) cancelAnimationFrame(drag.frame)
+    if (drag.mode === 'normal') {
+      if (drag.applied.size) setSelected([...drag.applied], false)
+    } else {
+      setPicked(drag.base)
+    }
+  }
+
+  const handlers = useRef({ end: endMarquee, cancel: cancelMarquee, exit: exitMode })
+  handlers.current = { end: endMarquee, cancel: cancelMarquee, exit: exitMode }
+  modeRef.current = mode
+
+  useEffect(() => {
+    const onMove = (event: MouseEvent) => {
+      const drag = dragRef.current
+      if (!drag) return
+      drag.lastX = event.clientX
+      drag.lastY = event.clientY
+      applyRef.current()
+    }
+    const onUp = () => handlers.current.end()
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') exitGroupMode()
+      if (event.key !== 'Escape') return
+      if (dragRef.current) {
+        handlers.current.cancel()
+        return
+      }
+      if (modeRef.current !== 'normal') handlers.current.exit()
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
@@ -150,131 +445,11 @@ export function QuestionsView() {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
       window.removeEventListener('keydown', onKey)
-      onUp()
+      document.body.style.userSelect = ''
     }
-  }, [groupMode, exitGroupMode])
-
-  /** Adds every selectable question between two questions, in list order. */
-  const selectRange = useCallback(
-    (fromId: string, toId: string) => {
-      const from = questions.findIndex((q) => q.id === fromId)
-      const to = questions.findIndex((q) => q.id === toId)
-      if (from < 0 || to < 0) return
-      const [lo, hi] = from <= to ? [from, to] : [to, from]
-      const next = new Set(baseRef.current)
-      for (let i = lo; i <= hi; i += 1) {
-        const item = questions[i]
-        if (!item.groupId) next.add(item.id)
-      }
-      setPicked(next)
-    },
-    [questions],
-  )
-  const selectRangeRef = useRef(selectRange)
-  selectRangeRef.current = selectRange
-
-  /** Scrolls the list while the pointer is near an edge, and keeps selecting. */
-  const tick = useCallback(() => {
-    rafRef.current = null
-    if (!draggingRef.current) return
-    const list = listRef.current
-    if (list) {
-      let scroller: HTMLElement | null = null
-      let node: HTMLElement | null = list.parentElement
-      while (node) {
-        const style = getComputedStyle(node)
-        if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 4) {
-          scroller = node
-          break
-        }
-        node = node.parentElement
-      }
-      const { x, y } = pointerRef.current
-      const edge = 90
-      const box = scroller?.getBoundingClientRect()
-      const top = box?.top ?? 0
-      const bottom = box?.bottom ?? window.innerHeight
-      let speed = 0
-      if (y < top + edge) speed = -Math.ceil((top + edge - y) / 3)
-      else if (y > bottom - edge) speed = Math.ceil((y - (bottom - edge)) / 3)
-      if (speed !== 0) {
-        const target: HTMLElement | Window = scroller ?? window
-        target.scrollBy({ top: speed, behavior: 'auto' })
-        const id = document
-          .elementFromPoint(x, y)
-          ?.closest('[data-qf-qid]')
-          ?.getAttribute('data-qf-qid')
-        const anchor = anchorRef.current
-        if (id && anchor) selectRangeRef.current(anchor, id)
-      }
-    }
-    rafRef.current = requestAnimationFrame(tickRef.current)
   }, [])
-  const tickRef = useRef(tick)
-  tickRef.current = tick
 
-  const onCellDown = (event: ReactMouseEvent<HTMLLIElement>, question: Question) => {
-    if (event.button !== 0 || question.groupId) return
-    event.preventDefault()
-    pointerRef.current = { x: event.clientX, y: event.clientY }
-    draggingRef.current = true
-    if (rafRef.current === null) rafRef.current = requestAnimationFrame(tickRef.current)
-    if (event.shiftKey && anchorRef.current) {
-      selectRange(anchorRef.current, question.id)
-      return
-    }
-    const next = new Set(picked)
-    if (next.has(question.id)) next.delete(question.id)
-    else next.add(question.id)
-    setPicked(next)
-    baseRef.current = next
-    anchorRef.current = question.id
-  }
-
-  const onCellEnter = (question: Question) => {
-    if (!draggingRef.current || question.groupId) return
-    selectRange(anchorRef.current ?? question.id, question.id)
-  }
-
-  const startGroupMode = () => {
-    setPicked(new Set())
-    baseRef.current = new Set()
-    anchorRef.current = null
-    setGroupMode(true)
-  }
-
-  const finishGroup = () => {
-    const ids = questions.filter((q) => picked.has(q.id) && !q.groupId).map((q) => q.id)
-    if (ids.length < 2) return
-    exitGroupMode()
-    createGroup(ids)
-  }
-
-  /** Groups render once, at the position of their first visible question. */
-  const blocks = useMemo(() => {
-    const list: Array<
-      | { kind: 'group'; group: QuestionGroup; members: Question[] }
-      | { kind: 'single'; question: Question }
-    > = []
-    const seen = new Set<string>()
-    for (const question of filtered) {
-      if (question.groupId && !seen.has(question.groupId)) {
-        const group = groups.find((item) => item.id === question.groupId)
-        if (group) {
-          seen.add(group.id)
-          list.push({
-            kind: 'group',
-            group,
-            members: questions.filter((item) => item.groupId === group.id),
-          })
-          continue
-        }
-      }
-      if (question.groupId && seen.has(question.groupId)) continue
-      list.push({ kind: 'single', question })
-    }
-    return list
-  }, [filtered, questions, groups])
+  /* --------------------------------------------------------------- dialogs */
 
   const openSplit = (question: Question) => {
     setSplitTarget(question)
@@ -338,8 +513,23 @@ export function QuestionsView() {
           }
     : null
 
+  const blocksFor = (slot: number) => blockSlots.get(slot) ?? []
+
+  const renderPromptCards = (slot: number) =>
+    blocksFor(slot).map((block) => (
+      <li key={block.id}>
+        <PromptBlockCard
+          block={block}
+          editable={inPrompt}
+          onChange={(text) => updatePromptBlock(block.id, text)}
+          onDelete={() => deletePromptBlock(block.id)}
+          onMove={(direction) => movePromptBlock(block.id, direction)}
+        />
+      </li>
+    ))
+
   return (
-    <div className="mx-auto w-full max-w-4xl space-y-3.5 p-4 pb-28 sm:p-6">
+    <div className="mx-auto w-full max-w-5xl space-y-3 p-4 pb-28 sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
@@ -351,28 +541,13 @@ export function QuestionsView() {
           </div>
           <p className="mt-1 text-[11px] text-ink-3">
             {selected.length} selected · {reviewCount} to review
+            {promptBlocks.length > 0 ? ` · ${promptBlocks.length} prompts` : ''}
           </p>
         </div>
-        <div className="flex items-center gap-1.5">
-          <Button
-            size="sm"
-            variant={groupMode ? 'soft' : 'ghost'}
-            onClick={startGroupMode}
-            disabled={groupMode || questions.length < 2}
-            title="Select questions to answer in one submission"
-          >
-            <Layers className="h-3.5 w-3.5" />
-            Group
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => setPreviewOpen(true)} disabled={!questions.length}>
-            <Eye className="h-3.5 w-3.5" />
-            Source
-          </Button>
-          <Button size="sm" variant="primary" onClick={() => setView('queue')} disabled={!questions.length}>
-            Queue
-            <ArrowRight className="h-3.5 w-3.5" />
-          </Button>
-        </div>
+        <Button size="sm" variant="primary" onClick={() => setView('queue')} disabled={!questions.length}>
+          Queue
+          <ArrowRight className="h-3.5 w-3.5" />
+        </Button>
       </div>
 
       {questions.length === 0 ? (
@@ -406,217 +581,360 @@ export function QuestionsView() {
           />
         </Card>
       ) : (
-        <>
-          {groupMode && (
-            <div className="sticky top-2 z-20 flex items-center gap-2 rounded-2xl border border-brand/30 bg-[#0b0709]/95 px-3 py-2 backdrop-blur-md animate-rise">
-              <span className="text-[11px] font-medium text-ink">
-                {picked.size} <span className="font-normal text-ink-3">selected</span>
-              </span>
-              <span className="ml-auto flex items-center gap-1.5">
-                <Button size="sm" variant="ghost" onClick={exitGroupMode}>
-                  Cancel
-                </Button>
-                {picked.size >= 2 && (
-                  <Button size="sm" variant="primary" onClick={finishGroup}>
-                    <Check className="h-3.5 w-3.5" />
-                    Done
-                  </Button>
+        <div className="flex gap-2.5">
+          {/* Fixed left controls for the list only, not the app navigation. */}
+          <aside className="sticky top-2 z-20 flex-none self-start">
+            <div className="flex w-[54px] flex-col gap-0.5 rounded-xl border border-line bg-surface/95 p-1 backdrop-blur-md">
+              <ToolButton
+                icon={<ListChecks className="h-3.5 w-3.5" />}
+                label="Select"
+                active={allFilteredSelected}
+                disabled={mode !== 'normal'}
+                onClick={() => selectAll(!allFilteredSelected)}
+                title={allFilteredSelected ? 'Clear the selection' : 'Select all questions'}
+              />
+              <ToolButton
+                icon={<Layers className="h-3.5 w-3.5" />}
+                label="Group"
+                active={inGroup}
+                disabled={mode !== 'normal'}
+                onClick={startGroupMode}
+                title="Select questions to answer in one submission"
+              />
+              <ToolButton
+                icon={<Wand2 className="h-3.5 w-3.5" />}
+                label="Prompt"
+                active={inPrompt}
+                disabled={mode !== 'normal'}
+                onClick={startPromptMode}
+                title="Add instructions between questions"
+              />
+              <ToolButton
+                icon={<Search className="h-3.5 w-3.5" />}
+                label="Search"
+                active={panel === 'search' || Boolean(query)}
+                disabled={mode !== 'normal'}
+                onClick={() => setPanel(panel === 'search' ? null : 'search')}
+              />
+              <ToolButton
+                icon={<FilterIcon className="h-3.5 w-3.5" />}
+                label="Filter"
+                active={panel === 'filter' || filter !== 'all'}
+                disabled={mode !== 'normal'}
+                onClick={() => setPanel(panel === 'filter' ? null : 'filter')}
+              />
+              <ToolButton
+                icon={<Check className="h-3.5 w-3.5" />}
+                label="Review"
+                disabled={mode !== 'normal' || !selected.length}
+                onClick={() => setReviewFor(selectedIds, reviewCount === 0)}
+                title={reviewCount > 0 ? 'Clear the review mark' : 'Mark the selection for review'}
+              />
+              <ToolButton
+                icon={<Copy className="h-3.5 w-3.5" />}
+                label="Dupe"
+                disabled={mode !== 'normal'}
+                onClick={() => (duplicateCount > 0 ? removeDuplicates() : detectDuplicates())}
+                title={
+                  duplicateCount > 0
+                    ? `Remove ${duplicateCount} duplicate questions`
+                    : 'Find near-identical questions'
+                }
+              />
+              <ToolButton
+                icon={<Plus className="h-3.5 w-3.5" />}
+                label="Add"
+                disabled={mode !== 'normal'}
+                onClick={() => setAddOpen(true)}
+              />
+              <ToolButton
+                icon={<Eye className="h-3.5 w-3.5" />}
+                label="Source"
+                onClick={() => setPreviewOpen(true)}
+              />
+              <ToolButton
+                icon={<Trash2 className="h-3.5 w-3.5" />}
+                label="Delete"
+                danger
+                disabled={mode !== 'normal' || !selected.length}
+                onClick={deleteSelected}
+                title={`Delete ${selected.length} selected questions`}
+              />
+            </div>
+
+            {panel && mode === 'normal' && (
+              <div className="absolute left-[60px] top-0 z-30 w-64 space-y-2 rounded-xl border border-line bg-surface p-2.5 shadow-2xl animate-rise">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] uppercase tracking-wider text-ink-3">
+                    {panel === 'search' ? 'Search' : 'Filters'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPanel(null)}
+                    aria-label="Close panel"
+                    className="rounded-md p-1 text-ink-3 hover:bg-elevated hover:text-ink"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+                {panel === 'search' ? (
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
+                    <Input
+                      autoFocus
+                      value={query}
+                      onChange={(event) => setQuery(event.target.value)}
+                      placeholder="Search questions"
+                      aria-label="Search questions"
+                      className="h-8 pl-8 text-xs"
+                    />
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {FILTERS.map((item) => (
+                      <Chip key={item.id} active={filter === item.id} onClick={() => setFilter(item.id)}>
+                        {item.label}
+                        {item.id === 'review' && reviewCount > 0 ? ` ${reviewCount}` : ''}
+                        {item.id === 'duplicates' && duplicateCount > 0 ? ` ${duplicateCount}` : ''}
+                      </Chip>
+                    ))}
+                  </div>
                 )}
-              </span>
-            </div>
-          )}
-
-          {!groupMode && (
-          <div className="space-y-2.5 rounded-2xl border border-line bg-surface p-2.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="relative min-w-[9rem] flex-1">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
-                <Input
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Search"
-                  aria-label="Search questions"
-                  className="h-8 pl-8 text-xs"
-                />
-              </div>
-              {FILTERS.map((item) => (
-                <Chip key={item.id} active={filter === item.id} onClick={() => setFilter(item.id)}>
-                  {item.label}
-                  {item.id === 'review' && reviewCount > 0 ? ` ${reviewCount}` : ''}
-                </Chip>
-              ))}
-              <span className="ml-auto flex items-center gap-0.5">
-                <Button size="sm" variant="ghost" onClick={() => setAddOpen(true)}>
-                  <Plus className="h-3.5 w-3.5" />
-                  Add
-                </Button>
-                <Button size="sm" variant="ghost" onClick={detectDuplicates} title="Find near-identical questions">
-                  <Copy className="h-3.5 w-3.5" />
-                </Button>
-                {duplicateCount > 0 && (
-                  <Button size="sm" variant="danger" onClick={removeDuplicates}>
-                    Remove {duplicateCount}
-                  </Button>
-                )}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2 border-t border-line-soft pt-1.5">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-ink-3">
-                <input
-                  type="checkbox"
-                  checked={allFilteredSelected}
-                  ref={(el) => {
-                    if (el) el.indeterminate = !allFilteredSelected && filtered.some((q) => q.selected)
-                  }}
-                  onChange={(event) => selectAll(event.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-line bg-app accent-[var(--color-brand)]"
-                />
-                {allFilteredSelected ? 'Clear all' : 'Select all'}
-              </label>
-              <span className="text-[10px] text-ink-3">{filtered.length} shown</span>
-            </div>
-          </div>
-          )}
-
-          {!groupMode && selected.length > 0 && (
-            <ActionBar
-              selectedCount={selected.length}
-              reviewCount={reviewCount}
-              onPrompt={() => setPromptTarget({ kind: 'bulk', ids: selectedIds })}
-              onFormat={() => {
-                setBulkFormat(undefined)
-                setFormatOpen(true)
-              }}
-              onReview={() => setReviewFor(selectedIds, reviewCount === 0)}
-              onRemove={deleteSelected}
-              onClear={() => selectAll(false)}
-            />
-          )}
-
-          {filtered.length === 0 ? (
-            <Card>
-              <EmptyState
-                icon={<Search className="h-5 w-5" />}
-                title="No match"
-                action={
-                  <Button
-                    size="sm"
+                <div className="flex items-center justify-between border-t border-line-soft pt-1.5 text-[10px] text-ink-3">
+                  <span>{filtered.length} shown</span>
+                  <button
+                    type="button"
                     onClick={() => {
                       setQuery('')
                       setFilter('all')
                     }}
+                    className="rounded-md px-1.5 py-0.5 hover:bg-elevated hover:text-ink"
                   >
-                    Clear
+                    Reset
+                  </button>
+                </div>
+                {selected.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 border-t border-line-soft pt-1.5">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-1.5 text-[10px]"
+                      onClick={() => setPromptTarget({ kind: 'bulk', ids: selectedIds })}
+                    >
+                      <Wand2 className="h-3 w-3" />
+                      Bulk prompt
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-1.5 text-[10px]"
+                      onClick={() => {
+                        setBulkFormat(undefined)
+                        setFormatOpen(true)
+                      }}
+                    >
+                      Format
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+          </aside>
+
+          <div className="min-w-0 flex-1 space-y-2">
+            {mode !== 'normal' && (
+              <div className="sticky top-2 z-20 flex items-center gap-2 rounded-xl border border-brand/30 bg-[#0b0709]/95 px-3 py-2 backdrop-blur-md animate-rise">
+                <span className="text-[11px] font-medium text-ink">
+                  {inGroup ? (
+                    <>
+                      {picked.size} <span className="font-normal text-ink-3">selected</span>
+                    </>
+                  ) : (
+                    'Prompt mode'
+                  )}
+                </span>
+                {inGroup && picked.size < 2 && (
+                  <span className="text-[10px] text-ink-3">Shift-drag to select</span>
+                )}
+                <span className="ml-auto flex items-center gap-1.5">
+                  <Button size="sm" variant="ghost" onClick={exitMode}>
+                    Cancel
                   </Button>
-                }
-              />
-            </Card>
-          ) : (
-            <ol
-              ref={listRef}
-              className={cn('space-y-2', groupMode && 'select-none')}
-              aria-label="Extracted questions"
-            >
-              {blocks.map((block) => {
-                if (block.kind === 'group') {
-                  return (
-                    <li key={`group-${block.group.id}`}>
-                      <div className={groupMode ? 'pointer-events-none opacity-60' : undefined}>
-                      <GroupCard
-                        group={block.group}
-                        count={block.members.length}
-                        onUpdate={(patch) => updateGroup(block.group.id, patch)}
-                        onDelete={() => deleteGroup(block.group.id)}
-                        onEditPrompt={() => setPromptTarget({ kind: 'group', group: block.group })}
-                      >
-                        {block.members.map((question, memberIndex) => (
-                          <QuestionCard
-                            key={question.id}
-                            question={question}
-                            dense
-                            index={questions.findIndex((q) => q.id === question.id)}
-                            isActive={question.id === session.activeQuestionId}
-                            onPrompt={() => setPromptTarget({ kind: 'question', question })}
-                            onOpen={() => {
-                              setActiveQuestion(question.id)
-                              setView('queue')
-                            }}
-                            onMove={(direction) => {
-                              const from = questions.findIndex((q) => q.id === question.id)
-                              const to = from + direction
-                              if (to >= 0 && to < questions.length) reorderQuestions(from, to)
-                            }}
-                          />
-                        ))}
-                        {block.members.length < 2 && (
-                          <p className="px-2 pb-1 text-[10px] text-ink-3">
-                            Add a second question to this group to send them together.
-                          </p>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={inGroup && picked.size < 2}
+                    onClick={() => (inGroup ? finishGroup() : exitMode())}
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    Done
+                  </Button>
+                </span>
+              </div>
+            )}
+
+            {filtered.length === 0 ? (
+              <Card>
+                <EmptyState
+                  icon={<Search className="h-5 w-5" />}
+                  title="No match"
+                  action={
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        setQuery('')
+                        setFilter('all')
+                      }}
+                    >
+                      Clear
+                    </Button>
+                  }
+                />
+              </Card>
+            ) : (
+              <ol
+                ref={listRef}
+                onMouseDown={startMarquee}
+                className={cn('space-y-2', (inGroup || marquee) && 'select-none')}
+                aria-label="Extracted questions"
+              >
+                {renderPromptCards(-1)}
+                {inPrompt && (
+                  <li>
+                    <PromptSlot onAdd={() => addPromptBlock(null)} />
+                  </li>
+                )}
+
+                {blocks.map((block) => {
+                  const afterId = filtered[block.end]?.id ?? null
+                  if (block.kind === 'group') {
+                    return (
+                      <Fragment key={`group-${block.group.id}`}>
+                        <li>
+                          <div className={inGroup ? 'pointer-events-none opacity-60' : undefined}>
+                            <GroupCard
+                              group={block.group}
+                              count={block.members.length}
+                              onUpdate={(patch) => updateGroup(block.group.id, patch)}
+                              onDelete={() => deleteGroup(block.group.id)}
+                              onEditPrompt={() => setPromptTarget({ kind: 'group', group: block.group })}
+                            >
+                              {block.members.map((question) => (
+                                <QuestionCard
+                                  key={question.id}
+                                  question={question}
+                                  dense
+                                  index={questions.findIndex((q) => q.id === question.id)}
+                                  isActive={question.id === session.activeQuestionId}
+                                  onPrompt={() => setPromptTarget({ kind: 'question', question })}
+                                  onOpen={() => {
+                                    setActiveQuestion(question.id)
+                                    setView('queue')
+                                  }}
+                                  onMove={(direction) => {
+                                    const from = questions.findIndex((q) => q.id === question.id)
+                                    const to = from + direction
+                                    if (to >= 0 && to < questions.length) reorderQuestions(from, to)
+                                  }}
+                                />
+                              ))}
+                              {block.members.length < 2 && (
+                                <p className="px-2 pb-1 text-[10px] text-ink-3">
+                                  Add a second question to this group to send them together.
+                                </p>
+                              )}
+                            </GroupCard>
+                          </div>
+                        </li>
+                        {renderPromptCards(block.end)}
+                        {inPrompt && afterId && (
+                          <li>
+                            <PromptSlot onAdd={() => addPromptBlock(afterId)} />
+                          </li>
                         )}
-                      </GroupCard>
-                      </div>
-                    </li>
+                      </Fragment>
+                    )
+                  }
+
+                  const question = block.question
+                  const index = filtered.findIndex((q) => q.id === question.id)
+                  return (
+                    <Fragment key={question.id}>
+                      <QuestionCard
+                        question={question}
+                        index={questions.findIndex((q) => q.id === question.id)}
+                        isActive={question.id === session.activeQuestionId}
+                        selectMode={inGroup}
+                        groupSelected={picked.has(question.id)}
+                        isDragging={dragIndex === index}
+                        isOver={overIndex === index && dragIndex !== index}
+                        canMerge={questions.findIndex((q) => q.id === question.id) < questions.length - 1}
+                        onDragStart={() => setDragIndex(index)}
+                        onDragOver={() => setOverIndex(index)}
+                        onDragEnd={() => {
+                          setDragIndex(null)
+                          setOverIndex(null)
+                        }}
+                        onDrop={(event) => onDrop(event, index)}
+                        onMove={(direction) => {
+                          const from = questions.findIndex((q) => q.id === question.id)
+                          const to = from + direction
+                          if (to >= 0 && to < questions.length) reorderQuestions(from, to)
+                        }}
+                        onOpen={() => {
+                          setActiveQuestion(question.id)
+                          setView('queue')
+                        }}
+                        onPrompt={() => setPromptTarget({ kind: 'question', question })}
+                        onSplit={() => openSplit(question)}
+                        onMerge={() => mergeWithNext(question.id)}
+                      />
+                      {renderPromptCards(block.end)}
+                      {inPrompt && afterId && (
+                        <li>
+                          <PromptSlot onAdd={() => addPromptBlock(afterId)} />
+                        </li>
+                      )}
+                    </Fragment>
                   )
-                }
+                })}
+              </ol>
+            )}
 
-                const question = block.question
-                const index = filtered.findIndex((q) => q.id === question.id)
-                return (
-                  <QuestionCard
-                    key={question.id}
-                    question={question}
-                    index={questions.findIndex((q) => q.id === question.id)}
-                    isActive={question.id === session.activeQuestionId}
-                    selectMode={groupMode}
-                    groupSelected={picked.has(question.id)}
-                    onGroupMouseDown={(event) => onCellDown(event, question)}
-                    onGroupMouseEnter={() => onCellEnter(question)}
-                    isDragging={dragIndex === index}
-                    isOver={overIndex === index && dragIndex !== index}
-                    canMerge={questions.findIndex((q) => q.id === question.id) < questions.length - 1}
-                    onDragStart={() => setDragIndex(index)}
-                    onDragOver={() => setOverIndex(index)}
-                    onDragEnd={() => {
-                      setDragIndex(null)
-                      setOverIndex(null)
-                    }}
-                    onDrop={(event) => onDrop(event, index)}
-                    onMove={(direction) => {
-                      const from = questions.findIndex((q) => q.id === question.id)
-                      const to = from + direction
-                      if (to >= 0 && to < questions.length) reorderQuestions(from, to)
-                    }}
-                    onOpen={() => {
-                      setActiveQuestion(question.id)
-                      setView('queue')
-                    }}
-                    onPrompt={() => setPromptTarget({ kind: 'question', question })}
-                    onSplit={() => openSplit(question)}
-                    onMerge={() => mergeWithNext(question.id)}
-                  />
-                )
-              })}
-            </ol>
-          )}
-
-          <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[10px] text-ink-3">
-            <span>
-              {groupMode
-                ? 'Click to select · shift-click for a range'
-                : 'Drag to reorder · double-click to edit'}
-            </span>
-            <span className="flex items-center gap-1">
-              <Button size="sm" variant="ghost" onClick={() => setAddOpen(true)}>
-                <Plus className="h-3 w-3" />
-                Add
-              </Button>
-              <Button size="sm" variant="ghost" onClick={reExtract} loading={state.extracting}>
-                <RefreshCw className="h-3 w-3" />
-                Re-extract
-              </Button>
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[10px] text-ink-3">
+              <span>
+                {inGroup
+                  ? 'Shift-drag a box to select · click a card to toggle'
+                  : inPrompt
+                    ? 'Hover between cards and press plus'
+                    : 'Shift-drag to marquee select · drag a card to reorder'}
+              </span>
+              <span className="flex items-center gap-1">
+                <Button size="sm" variant="ghost" onClick={() => setAddOpen(true)}>
+                  <Plus className="h-3 w-3" />
+                  Add
+                </Button>
+                <Button size="sm" variant="ghost" onClick={reExtract} loading={state.extracting}>
+                  <RefreshCw className="h-3 w-3" />
+                  Re-extract
+                </Button>
+              </span>
+            </div>
           </div>
-        </>
+        </div>
+      )}
+
+      {marquee && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed z-40 rounded-[2px] border border-brand/85 bg-brand/15"
+          style={{
+            left: marquee.left,
+            top: marquee.top,
+            width: marquee.width,
+            height: marquee.height,
+          }}
+        />
       )}
 
       <PromptEditor

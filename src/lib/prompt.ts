@@ -82,15 +82,17 @@ export function resolveQuestionFormat(
 
 /**
  * The plain-text prompt written into the ChatGPT composer: global instructions,
- * the marks and format, the question's own prompt (or the group prompt), then the
- * question.
+ * the active sequence instruction, the marks and format, the question's own
+ * prompt (or the group prompt), then the question.
  */
 export function buildQuestionPrompt(
   question: Question,
   config: InstructionConfig,
   group?: QuestionGroup,
+  sequence?: string,
 ): string {
   const lines = [buildInstructionText(config), '']
+  if (sequence?.trim()) lines.push(`Sequence instruction for this question: ${sequence.trim()}`, '')
   if (question.marks) lines.push(`This question carries ${question.marks} marks.`, '')
   const format = answerFormatInstruction(resolveQuestionFormat(question, group))
   if (format) lines.push(format, '')
@@ -108,10 +110,18 @@ export function buildGroupPrompt(
   group: QuestionGroup,
   questions: Question[],
   config: InstructionConfig,
+  /** The prompt block that governs each member. A group can cross block boundaries. */
+  sequenceFor?: (question: Question) => string | undefined,
 ): string {
   const lines = [buildInstructionText(config), '']
   const mode = GROUP_ANSWER_MODES.find((item) => item.id === group.answerMode) ?? GROUP_ANSWER_MODES[0]
   lines.push(`This is one group of ${questions.length} questions, titled "${group.name}".`, mode.instruction, '')
+  const sequences = questions.map((question) => sequenceFor?.(question)?.trim() || undefined)
+  const shared = new Set(sequences.filter(Boolean))
+  const everyMember = sequences.every(Boolean)
+  if (shared.size === 1 && everyMember) {
+    lines.push(`Sequence instruction for the whole group: ${[...shared][0]}`, '')
+  }
   const format = answerFormatInstruction(group.format)
   if (format) lines.push(format, '')
   if (group.prompt?.trim()) lines.push(`Group instructions: ${group.prompt.trim()}`, '')
@@ -122,6 +132,10 @@ export function buildGroupPrompt(
     lines.push(`${label}${marks}: ${question.text}`)
     const own = (question.prompt ?? question.instructions ?? '').trim()
     if (own) lines.push(`Format for this question: ${own}`)
+    const sequence = sequences[index]
+    if (sequence && !(shared.size === 1 && everyMember)) {
+      lines.push(`Sequence instruction for this question: ${sequence}`)
+    }
     lines.push('')
   })
   return lines.join('\n').trimEnd()

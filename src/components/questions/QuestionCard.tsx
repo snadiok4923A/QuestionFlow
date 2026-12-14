@@ -1,4 +1,4 @@
-import { useEffect, useState, type DragEvent, type MouseEvent } from 'react'
+import { useEffect, useState, type DragEvent } from 'react'
 import {
   ArrowRight,
   ArrowUp,
@@ -27,8 +27,6 @@ export function QuestionCard({
   dense = false,
   selectMode = false,
   groupSelected = false,
-  onGroupMouseDown,
-  onGroupMouseEnter,
   isDragging = false,
   isOver = false,
   onDragStart,
@@ -49,8 +47,6 @@ export function QuestionCard({
   /** Group selection mode: the card is a selection cell, not an editor. */
   selectMode?: boolean
   groupSelected?: boolean
-  onGroupMouseDown?: (event: MouseEvent<HTMLLIElement>) => void
-  onGroupMouseEnter?: () => void
   isDragging?: boolean
   isOver?: boolean
   onDragStart?: () => void
@@ -87,11 +83,9 @@ export function QuestionCard({
 
   return (
     <li
-      data-qf-qid={selectMode ? question.id : undefined}
+      data-qf-qid={selectMode && question.groupId ? undefined : question.id}
       draggable={!editing && !selectMode && Boolean(onDragStart)}
       onDragStart={selectMode ? undefined : onDragStart}
-      onMouseDown={selectMode ? onGroupMouseDown : undefined}
-      onMouseEnter={selectMode ? onGroupMouseEnter : undefined}
       onDragOver={
         onDragOver
           ? (event) => {

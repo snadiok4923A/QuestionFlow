@@ -16,6 +16,7 @@ import {
   type DocInfo,
   type ExtractedQuestion,
   type InstructionConfig,
+  type PromptBlock,
   type Question,
   type QuestionGroup,
   type QuestionStatus,
@@ -30,6 +31,7 @@ import { findDuplicateGroups } from '../lib/extract/duplicates'
 import { parseFile, textToPages, type ParseProgress } from '../lib/document/parse'
 import { firstActionableId, nextActionableId, nextSelectedId, previousSelectedId, pruneSessionPointers, queueProgress, resolveQuestion as resolveQuestionEntry, selectedQuestions, type ResolutionAction } from '../lib/queue/machine'
 import { buildGroupPrompt, buildQuestionPrompt } from '../lib/prompt'
+import { activePromptBlock, orderPromptBlocks, promptBlockText } from '../lib/promptBlocks'
 import {
   fetchExtensionStatus,
   fillWithExtension,
@@ -127,13 +129,30 @@ function isGroupFollower(session: Session, question: Question): boolean {
   return members.length > 1 && members[0]?.id !== question.id
 }
 
+/** The sequence instruction that governs one question, if a block is above it. */
+export function sequenceInstructionFor(session: Session, question: Question): string | undefined {
+  return promptBlockText(
+    activePromptBlock(session.questions, session.promptBlocks, question.id),
+  )
+}
+
 /** The prompt for one send. A group leader carries all of its group's questions. */
 export function promptForQuestion(session: Session, question: Question): string {
   const group = groupOf(session, question)
   if (group && isGroupLeader(session, question)) {
-    return buildGroupPrompt(group, groupMembers(session, group.id), session.instructions)
+    return buildGroupPrompt(
+      group,
+      groupMembers(session, group.id),
+      session.instructions,
+      (member) => sequenceInstructionFor(session, member),
+    )
   }
-  return buildQuestionPrompt(question, session.instructions, group)
+  return buildQuestionPrompt(
+    question,
+    session.instructions,
+    group,
+    sequenceInstructionFor(session, question),
+  )
 }
 
 /** Unfinished groupmates covered by the leader's single answer. */
@@ -180,6 +199,7 @@ type Action =
   | { type: 'question:replace'; sessionId: string; id: string; questions: Question[] }
   | { type: 'question:reorder'; sessionId: string; from: number; to: number }
   | { type: 'questions:selectAll'; sessionId: string; selected: boolean }
+  | { type: 'questions:setSelected'; sessionId: string; ids: string[]; selected: boolean }
   | { type: 'parse'; parse: ParseState | null }
   | { type: 'extracting'; value: boolean }
   | { type: 'extension'; info: ExtensionInfo }
@@ -267,12 +287,23 @@ function reducer(state: AppState, action: Action): AppState {
         activeQuestionId: session.activeQuestionId ?? action.question.id,
       }))
     case 'question:delete':
-      return withSession(state, action.sessionId, (session) =>
-        pruneSessionPointers({
-          ...session,
-          questions: session.questions.filter((q) => !action.ids.includes(q.id)),
-        }),
-      )
+      return withSession(state, action.sessionId, (session) => {
+        const questions = session.questions.filter((q) => !action.ids.includes(q.id))
+        // A block anchored to a deleted question keeps its scope: it moves to the
+        // nearest question above the one that went away.
+        const promptBlocks = session.promptBlocks?.map((block) => {
+          if (!block.afterId || !action.ids.includes(block.afterId)) return block
+          const gone = session.questions.findIndex((q) => q.id === block.afterId)
+          for (let i = gone - 1; i >= 0; i -= 1) {
+            const candidate = session.questions[i]
+            if (candidate && !action.ids.includes(candidate.id)) {
+              return { ...block, afterId: candidate.id }
+            }
+          }
+          return { ...block, afterId: null }
+        })
+        return pruneSessionPointers({ ...session, questions, promptBlocks })
+      })
     case 'question:replace':
       return withSession(state, action.sessionId, (session) => {
         const index = session.questions.findIndex((q) => q.id === action.id)
@@ -302,6 +333,15 @@ function reducer(state: AppState, action: Action): AppState {
         ...session,
         questions: session.questions.map((q) => ({ ...q, selected: action.selected })),
       }))
+    case 'questions:setSelected': {
+      const ids = new Set(action.ids)
+      return withSession(state, action.sessionId, (session) => ({
+        ...session,
+        questions: session.questions.map((q) =>
+          ids.has(q.id) ? { ...q, selected: action.selected } : q,
+        ),
+      }))
+    }
     case 'parse':
       return { ...state, parse: action.parse }
     case 'extracting':
@@ -354,6 +394,7 @@ export interface AppContextValue {
   deleteSelected: () => void
   toggleSelect: (id: string) => void
   selectAll: (selected: boolean) => void
+  setSelected: (ids: string[], selected: boolean) => void
   reorderQuestions: (from: number, to: number) => void
   splitQuestion: (id: string, parts: string[]) => void
   mergeWithNext: (id: string) => void
@@ -380,6 +421,11 @@ export interface AppContextValue {
   resolveQuestion: (id: string, action: ResolutionAction) => void
   clearReview: (id: string) => void
   groups: QuestionGroup[]
+  promptBlocks: PromptBlock[]
+  addPromptBlock: (afterId: string | null) => void
+  updatePromptBlock: (id: string, text: string) => void
+  deletePromptBlock: (id: string) => void
+  movePromptBlock: (id: string, direction: -1 | 1) => void
   createGroup: (ids: string[]) => void
   updateGroup: (id: string, patch: Partial<QuestionGroup>) => void
   deleteGroup: (id: string) => void
@@ -502,6 +548,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const queue = useMemo(() => (session ? selectedQuestions(session.questions) : []), [session])
   const progress = useMemo(() => queueProgress(session?.questions ?? []), [session?.questions])
   const groups = useMemo(() => session?.groups ?? [], [session])
+  const promptBlocks = useMemo(() => session?.promptBlocks ?? [], [session])
   const activeQuestion = useMemo(
     () => session?.questions.find((q) => q.id === session.activeQuestionId) ?? queue[0] ?? null,
     [session, queue],
@@ -834,6 +881,76 @@ export function AppProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'question:reorder', sessionId, from, to })
     },
     [dispatch],
+  )
+
+  /** One batched write for marquee selection, so a drag does not patch each row. */
+  const setSelected = useCallback(
+    (ids: string[], selected: boolean) => {
+      const sessionId = mirror.current.activeId
+      if (!sessionId || !ids.length) return
+      dispatch({ type: 'questions:setSelected', sessionId, ids, selected })
+    },
+    [dispatch],
+  )
+
+  const addPromptBlock = useCallback(
+    (afterId: string | null) => {
+      const current = currentSession()
+      if (!current) return
+      const block: PromptBlock = { id: crypto.randomUUID(), text: '', afterId }
+      patchSession({ promptBlocks: [...(current.promptBlocks ?? []), block] }, current.id)
+    },
+    [currentSession, patchSession],
+  )
+
+  const updatePromptBlock = useCallback(
+    (id: string, text: string) => {
+      const current = currentSession()
+      if (!current) return
+      patchSession(
+        {
+          promptBlocks: (current.promptBlocks ?? []).map((block) =>
+            block.id === id ? { ...block, text } : block,
+          ),
+        },
+        current.id,
+      )
+    },
+    [currentSession, patchSession],
+  )
+
+  const deletePromptBlock = useCallback(
+    (id: string) => {
+      const current = currentSession()
+      if (!current) return
+      patchSession(
+        { promptBlocks: (current.promptBlocks ?? []).filter((block) => block.id !== id) },
+        current.id,
+      )
+    },
+    [currentSession, patchSession],
+  )
+
+  /** Swaps two neighbouring blocks. Their anchor questions move with them. */
+  const movePromptBlock = useCallback(
+    (id: string, direction: -1 | 1) => {
+      const current = currentSession()
+      if (!current) return
+      const ordered = orderPromptBlocks(current.questions, current.promptBlocks ?? [])
+      const at = ordered.findIndex((item) => item.block.id === id)
+      const target = at + direction
+      if (at < 0 || target < 0 || target >= ordered.length) return
+      const anchorId = (anchor: number) =>
+        anchor < 0 ? null : current.questions[anchor]?.id ?? null
+      const items = ordered.map((item) => item.block)
+      const moved: PromptBlock = { ...items[at], afterId: anchorId(ordered[target].anchor) }
+      const other: PromptBlock = { ...items[target], afterId: anchorId(ordered[at].anchor) }
+      const next = items.map((item, index) =>
+        index === at ? moved : index === target ? other : item,
+      )
+      patchSession({ promptBlocks: next }, current.id)
+    },
+    [currentSession, patchSession],
   )
 
   const splitQuestion = useCallback(
@@ -1949,6 +2066,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       deleteSelected,
       toggleSelect,
       selectAll,
+      setSelected,
       reorderQuestions,
       splitQuestion,
       mergeWithNext,
@@ -1975,6 +2093,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       resolveQuestion: resolveInterrupted,
       clearReview,
       groups,
+      promptBlocks,
+      addPromptBlock,
+      updatePromptBlock,
+      deletePromptBlock,
+      movePromptBlock,
       createGroup,
       updateGroup,
       deleteGroup,
@@ -2008,6 +2131,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       deleteSelected,
       toggleSelect,
       selectAll,
+      setSelected,
       reorderQuestions,
       splitQuestion,
       mergeWithNext,
@@ -2034,6 +2158,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       resolveInterrupted,
       clearReview,
       groups,
+      promptBlocks,
+      addPromptBlock,
+      updatePromptBlock,
+      deletePromptBlock,
+      movePromptBlock,
       createGroup,
       updateGroup,
       deleteGroup,
