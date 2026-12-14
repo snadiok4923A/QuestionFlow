@@ -1,9 +1,19 @@
-import { useMemo, useState, type DragEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type MouseEvent as ReactMouseEvent,
+} from 'react'
 import {
   ArrowRight,
+  Check,
   Copy,
   Eye,
   FileText,
+  Layers,
   ListChecks,
   Plus,
   RefreshCw,
@@ -12,6 +22,7 @@ import {
   Upload,
 } from 'lucide-react'
 import { useApp } from '../store/AppStore'
+import { cn } from '../lib/utils'
 import { Button, Card, Chip, EmptyState, Input, Modal, Textarea } from './ui'
 import { QuestionCard } from './questions/QuestionCard'
 import { GroupCard } from './questions/GroupCard'
@@ -74,6 +85,16 @@ export function QuestionsView() {
 
   const questions = session?.questions ?? []
 
+  /* Temporary group selection. It never touches the queue's own selection. */
+  const [groupMode, setGroupMode] = useState(false)
+  const [picked, setPicked] = useState<Set<string>>(() => new Set())
+  const anchorRef = useRef<string | null>(null)
+  const baseRef = useRef<Set<string>>(new Set())
+  const draggingRef = useRef(false)
+  const pointerRef = useRef({ x: 0, y: 0 })
+  const rafRef = useRef<number | null>(null)
+  const listRef = useRef<HTMLOListElement | null>(null)
+
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
     return questions.filter((question) => {
@@ -98,6 +119,136 @@ export function QuestionsView() {
   const duplicateCount = questions.filter((q) => q.duplicateOf).length
   const reviewCount = selected.filter((q) => q.needsReview).length
   const allFilteredSelected = filtered.length > 0 && filtered.every((q) => q.selected)
+
+  const exitGroupMode = useCallback(() => {
+    draggingRef.current = false
+    anchorRef.current = null
+    baseRef.current = new Set()
+    setPicked(new Set())
+    setGroupMode(false)
+  }, [])
+
+  useEffect(() => {
+    if (!groupMode) return
+    const onMove = (event: MouseEvent) => {
+      pointerRef.current = { x: event.clientX, y: event.clientY }
+    }
+    const onUp = () => {
+      draggingRef.current = false
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') exitGroupMode()
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('keydown', onKey)
+      onUp()
+    }
+  }, [groupMode, exitGroupMode])
+
+  /** Adds every selectable question between two questions, in list order. */
+  const selectRange = useCallback(
+    (fromId: string, toId: string) => {
+      const from = questions.findIndex((q) => q.id === fromId)
+      const to = questions.findIndex((q) => q.id === toId)
+      if (from < 0 || to < 0) return
+      const [lo, hi] = from <= to ? [from, to] : [to, from]
+      const next = new Set(baseRef.current)
+      for (let i = lo; i <= hi; i += 1) {
+        const item = questions[i]
+        if (!item.groupId) next.add(item.id)
+      }
+      setPicked(next)
+    },
+    [questions],
+  )
+  const selectRangeRef = useRef(selectRange)
+  selectRangeRef.current = selectRange
+
+  /** Scrolls the list while the pointer is near an edge, and keeps selecting. */
+  const tick = useCallback(() => {
+    rafRef.current = null
+    if (!draggingRef.current) return
+    const list = listRef.current
+    if (list) {
+      let scroller: HTMLElement | null = null
+      let node: HTMLElement | null = list.parentElement
+      while (node) {
+        const style = getComputedStyle(node)
+        if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 4) {
+          scroller = node
+          break
+        }
+        node = node.parentElement
+      }
+      const { x, y } = pointerRef.current
+      const edge = 90
+      const box = scroller?.getBoundingClientRect()
+      const top = box?.top ?? 0
+      const bottom = box?.bottom ?? window.innerHeight
+      let speed = 0
+      if (y < top + edge) speed = -Math.ceil((top + edge - y) / 3)
+      else if (y > bottom - edge) speed = Math.ceil((y - (bottom - edge)) / 3)
+      if (speed !== 0) {
+        const target: HTMLElement | Window = scroller ?? window
+        target.scrollBy({ top: speed, behavior: 'auto' })
+        const id = document
+          .elementFromPoint(x, y)
+          ?.closest('[data-qf-qid]')
+          ?.getAttribute('data-qf-qid')
+        const anchor = anchorRef.current
+        if (id && anchor) selectRangeRef.current(anchor, id)
+      }
+    }
+    rafRef.current = requestAnimationFrame(tickRef.current)
+  }, [])
+  const tickRef = useRef(tick)
+  tickRef.current = tick
+
+  const onCellDown = (event: ReactMouseEvent<HTMLLIElement>, question: Question) => {
+    if (event.button !== 0 || question.groupId) return
+    event.preventDefault()
+    pointerRef.current = { x: event.clientX, y: event.clientY }
+    draggingRef.current = true
+    if (rafRef.current === null) rafRef.current = requestAnimationFrame(tickRef.current)
+    if (event.shiftKey && anchorRef.current) {
+      selectRange(anchorRef.current, question.id)
+      return
+    }
+    const next = new Set(picked)
+    if (next.has(question.id)) next.delete(question.id)
+    else next.add(question.id)
+    setPicked(next)
+    baseRef.current = next
+    anchorRef.current = question.id
+  }
+
+  const onCellEnter = (question: Question) => {
+    if (!draggingRef.current || question.groupId) return
+    selectRange(anchorRef.current ?? question.id, question.id)
+  }
+
+  const startGroupMode = () => {
+    setPicked(new Set())
+    baseRef.current = new Set()
+    anchorRef.current = null
+    setGroupMode(true)
+  }
+
+  const finishGroup = () => {
+    const ids = questions.filter((q) => picked.has(q.id) && !q.groupId).map((q) => q.id)
+    if (ids.length < 2) return
+    exitGroupMode()
+    createGroup(ids)
+  }
 
   /** Groups render once, at the position of their first visible question. */
   const blocks = useMemo(() => {
@@ -203,6 +354,16 @@ export function QuestionsView() {
           </p>
         </div>
         <div className="flex items-center gap-1.5">
+          <Button
+            size="sm"
+            variant={groupMode ? 'soft' : 'ghost'}
+            onClick={startGroupMode}
+            disabled={groupMode || questions.length < 2}
+            title="Select questions to answer in one submission"
+          >
+            <Layers className="h-3.5 w-3.5" />
+            Group
+          </Button>
           <Button size="sm" variant="ghost" onClick={() => setPreviewOpen(true)} disabled={!questions.length}>
             <Eye className="h-3.5 w-3.5" />
             Source
@@ -246,6 +407,26 @@ export function QuestionsView() {
         </Card>
       ) : (
         <>
+          {groupMode && (
+            <div className="sticky top-2 z-20 flex items-center gap-2 rounded-2xl border border-brand/30 bg-[#0b0709]/95 px-3 py-2 backdrop-blur-md animate-rise">
+              <span className="text-[11px] font-medium text-ink">
+                {picked.size} <span className="font-normal text-ink-3">selected</span>
+              </span>
+              <span className="ml-auto flex items-center gap-1.5">
+                <Button size="sm" variant="ghost" onClick={exitGroupMode}>
+                  Cancel
+                </Button>
+                {picked.size >= 2 && (
+                  <Button size="sm" variant="primary" onClick={finishGroup}>
+                    <Check className="h-3.5 w-3.5" />
+                    Done
+                  </Button>
+                )}
+              </span>
+            </div>
+          )}
+
+          {!groupMode && (
           <div className="space-y-2.5 rounded-2xl border border-line bg-surface p-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
               <div className="relative min-w-[9rem] flex-1">
@@ -295,12 +476,12 @@ export function QuestionsView() {
               <span className="text-[10px] text-ink-3">{filtered.length} shown</span>
             </div>
           </div>
+          )}
 
-          {selected.length > 0 && (
+          {!groupMode && selected.length > 0 && (
             <ActionBar
               selectedCount={selected.length}
               reviewCount={reviewCount}
-              onGroup={() => createGroup(selectedIds)}
               onPrompt={() => setPromptTarget({ kind: 'bulk', ids: selectedIds })}
               onFormat={() => {
                 setBulkFormat(undefined)
@@ -331,11 +512,16 @@ export function QuestionsView() {
               />
             </Card>
           ) : (
-            <ol className="space-y-2" aria-label="Extracted questions">
+            <ol
+              ref={listRef}
+              className={cn('space-y-2', groupMode && 'select-none')}
+              aria-label="Extracted questions"
+            >
               {blocks.map((block) => {
                 if (block.kind === 'group') {
                   return (
                     <li key={`group-${block.group.id}`}>
+                      <div className={groupMode ? 'pointer-events-none opacity-60' : undefined}>
                       <GroupCard
                         group={block.group}
                         count={block.members.length}
@@ -368,6 +554,7 @@ export function QuestionsView() {
                           </p>
                         )}
                       </GroupCard>
+                      </div>
                     </li>
                   )
                 }
@@ -380,6 +567,10 @@ export function QuestionsView() {
                     question={question}
                     index={questions.findIndex((q) => q.id === question.id)}
                     isActive={question.id === session.activeQuestionId}
+                    selectMode={groupMode}
+                    groupSelected={picked.has(question.id)}
+                    onGroupMouseDown={(event) => onCellDown(event, question)}
+                    onGroupMouseEnter={() => onCellEnter(question)}
                     isDragging={dragIndex === index}
                     isOver={overIndex === index && dragIndex !== index}
                     canMerge={questions.findIndex((q) => q.id === question.id) < questions.length - 1}
@@ -409,7 +600,11 @@ export function QuestionsView() {
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[10px] text-ink-3">
-            <span>Drag to reorder · double-click to edit</span>
+            <span>
+              {groupMode
+                ? 'Click to select · shift-click for a range'
+                : 'Drag to reorder · double-click to edit'}
+            </span>
             <span className="flex items-center gap-1">
               <Button size="sm" variant="ghost" onClick={() => setAddOpen(true)}>
                 <Plus className="h-3 w-3" />

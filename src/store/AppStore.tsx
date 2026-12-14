@@ -1717,14 +1717,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
     (ids: string[]) => {
       const current = currentSession()
       if (!current) return
-      const memberIds = current.questions.filter((q) => ids.includes(q.id)).map((q) => q.id)
+      const wanted = new Set(ids)
+      // One group per question: a question that already belongs to a group is
+      // skipped, so a second membership can never replace the first by accident.
+      const memberIds = current.questions
+        .filter((q) => wanted.has(q.id) && !q.groupId)
+        .map((q) => q.id)
       if (memberIds.length < 2) {
-        toast('info', 'Select at least two questions to make a group.')
+        toast('info', 'Select at least two questions that are not in a group.')
         return
       }
+      const used = new Set(
+        (current.groups ?? []).map((item) => Number(/^Group (\d+)$/.exec(item.name)?.[1] ?? 0)),
+      )
+      let nextNumber = 1
+      while (used.has(nextNumber)) nextNumber += 1
       const group: QuestionGroup = {
         id: crypto.randomUUID(),
-        name: `Group ${(current.groups?.length ?? 0) + 1}`,
+        name: `Group ${nextNumber}`,
         answerMode: 'separate',
       }
       dispatch({

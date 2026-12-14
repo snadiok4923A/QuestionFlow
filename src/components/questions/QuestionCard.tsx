@@ -1,8 +1,9 @@
-import { useEffect, useState, type DragEvent } from 'react'
+import { useEffect, useState, type DragEvent, type MouseEvent } from 'react'
 import {
   ArrowRight,
   ArrowUp,
   ArrowDown,
+  Check,
   GripVertical,
   Pencil,
   Scissors,
@@ -24,6 +25,10 @@ export function QuestionCard({
   index,
   isActive,
   dense = false,
+  selectMode = false,
+  groupSelected = false,
+  onGroupMouseDown,
+  onGroupMouseEnter,
   isDragging = false,
   isOver = false,
   onDragStart,
@@ -41,6 +46,11 @@ export function QuestionCard({
   index: number
   isActive?: boolean
   dense?: boolean
+  /** Group selection mode: the card is a selection cell, not an editor. */
+  selectMode?: boolean
+  groupSelected?: boolean
+  onGroupMouseDown?: (event: MouseEvent<HTMLLIElement>) => void
+  onGroupMouseEnter?: () => void
   isDragging?: boolean
   isOver?: boolean
   onDragStart?: () => void
@@ -77,8 +87,11 @@ export function QuestionCard({
 
   return (
     <li
-      draggable={!editing && Boolean(onDragStart)}
-      onDragStart={onDragStart}
+      data-qf-qid={selectMode ? question.id : undefined}
+      draggable={!editing && !selectMode && Boolean(onDragStart)}
+      onDragStart={selectMode ? undefined : onDragStart}
+      onMouseDown={selectMode ? onGroupMouseDown : undefined}
+      onMouseEnter={selectMode ? onGroupMouseEnter : undefined}
       onDragOver={
         onDragOver
           ? (event) => {
@@ -92,23 +105,46 @@ export function QuestionCard({
       className={cn(
         'group relative flex gap-2.5 rounded-xl border transition-all duration-150',
         dense ? 'border-line-soft bg-app/60 p-2.5' : 'border-line bg-surface p-3',
-        isActive ? 'border-brand/50 bg-brand/[0.06]' : 'hover:border-white/15',
-        !question.selected && 'opacity-55',
+        selectMode
+          ? groupSelected
+            ? 'border-brand/60 bg-brand/[0.09] ring-1 ring-brand/25'
+            : 'border-line bg-app hover:border-brand/35'
+          : isActive
+            ? 'border-brand/50 bg-brand/[0.06]'
+            : 'hover:border-white/15',
+        !question.selected && !selectMode && 'opacity-55',
         isDragging && 'opacity-40',
         isOver && 'ring-1 ring-brand/60',
-        question.priority && !isActive && 'border-brand/25',
-        !editing && Boolean(onDragStart) && 'cursor-grab active:cursor-grabbing',
+        question.priority && !isActive && !selectMode && 'border-brand/25',
+        selectMode && 'cursor-pointer select-none',
+        !editing && !selectMode && Boolean(onDragStart) && 'cursor-grab active:cursor-grabbing',
       )}
     >
       <div className="flex flex-none flex-col items-center gap-1.5 pt-0.5">
-        <GripVertical className="h-3.5 w-3.5 text-ink-3/60" aria-hidden="true" />
-        <input
-          type="checkbox"
-          checked={question.selected}
-          onChange={() => toggleSelect(question.id)}
-          aria-label={`Include question ${index + 1} in the queue`}
-          className="h-3.5 w-3.5 cursor-pointer rounded border-line bg-app accent-[var(--color-brand)]"
-        />
+        {selectMode ? (
+          <span
+            aria-hidden="true"
+            className={cn(
+              'flex h-4 w-4 items-center justify-center rounded-full border transition-colors',
+              groupSelected
+                ? 'border-brand bg-brand text-white'
+                : 'border-white/25 bg-transparent',
+            )}
+          >
+            {groupSelected && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+          </span>
+        ) : (
+          <>
+            <GripVertical className="h-3.5 w-3.5 text-ink-3/60" aria-hidden="true" />
+            <input
+              type="checkbox"
+              checked={question.selected}
+              onChange={() => toggleSelect(question.id)}
+              aria-label={`Include question ${index + 1} in the queue`}
+              className="h-3.5 w-3.5 cursor-pointer rounded border-line bg-app accent-[var(--color-brand)]"
+            />
+          </>
+        )}
       </div>
 
       <div className="min-w-0 flex-1">
@@ -189,6 +225,7 @@ export function QuestionCard({
         )}
       </div>
 
+      {!selectMode && (
       <div className="flex flex-none flex-col items-end gap-0.5">
         <div className="flex items-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
           <IconButton
@@ -240,6 +277,11 @@ export function QuestionCard({
           </IconButton>
         </div>
       </div>
+      )}
+
+      {selectMode && (
+        <span className="absolute inset-0 z-10 rounded-xl" aria-hidden="true" />
+      )}
     </li>
   )
 }

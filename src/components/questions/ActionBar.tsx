@@ -1,4 +1,4 @@
-import { AlertTriangle, Layers, Trash2, Type, Wand2, X } from 'lucide-react'
+import { AlertTriangle, Trash2, Type, Wand2, X } from 'lucide-react'
 import { Button } from '../ui'
 
 /**
@@ -8,7 +8,6 @@ import { Button } from '../ui'
 export function ActionBar({
   selectedCount,
   reviewCount,
-  onGroup,
   onPrompt,
   onFormat,
   onReview,
@@ -17,7 +16,6 @@ export function ActionBar({
 }: {
   selectedCount: number
   reviewCount: number
-  onGroup: () => void
   onPrompt: () => void
   onFormat: () => void
   onReview: () => void
@@ -29,10 +27,6 @@ export function ActionBar({
       <span className="mr-1 text-[11px] font-medium text-ink">
         {selectedCount} <span className="font-normal text-ink-3">selected</span>
       </span>
-      <Button size="sm" variant="soft" onClick={onGroup} title="Answer the selected questions in one submission">
-        <Layers className="h-3.5 w-3.5" />
-        Group
-      </Button>
       <Button size="sm" variant="ghost" onClick={onPrompt}>
         <Wand2 className="h-3.5 w-3.5" />
         Prompt
