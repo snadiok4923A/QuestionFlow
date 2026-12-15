@@ -27,6 +27,7 @@ export function QuestionCard({
   dense = false,
   selectMode = false,
   groupSelected = false,
+  searchMatch = false,
   isDragging = false,
   isOver = false,
   onDragStart,
@@ -47,6 +48,8 @@ export function QuestionCard({
   /** Group selection mode: the card is a selection cell, not an editor. */
   selectMode?: boolean
   groupSelected?: boolean
+  /** Current search query matches this question. */
+  searchMatch?: boolean
   isDragging?: boolean
   isOver?: boolean
   onDragStart?: () => void
@@ -111,6 +114,7 @@ export function QuestionCard({
         !question.selected && !selectMode && 'opacity-55',
         isDragging && 'opacity-40',
         isOver && 'ring-1 ring-brand/60',
+        searchMatch && 'ring-1 ring-[#22D3EE]',
         question.priority && !isActive && !selectMode && 'border-brand/25',
         selectMode && 'cursor-pointer select-none',
         !editing && !selectMode && Boolean(onDragStart) && 'cursor-grab active:cursor-grabbing',

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { ChevronDown, ChevronRight, Layers, Ungroup, Wand2 } from 'lucide-react'
 import { Badge, Chip, IconButton } from '../ui'
 import { answerFormatLabel, GROUP_ANSWER_MODES, type QuestionGroup } from '../../types'
@@ -14,6 +14,8 @@ export function GroupCard({
   onUpdate,
   onDelete,
   onEditPrompt,
+  searchMatchCount = 0,
+  reveal = false,
   children,
 }: {
   group: QuestionGroup
@@ -21,10 +23,18 @@ export function GroupCard({
   onUpdate: (patch: Partial<QuestionGroup>) => void
   onDelete: () => void
   onEditPrompt: () => void
+  /** Matching questions in this group for the current search query. */
+  searchMatchCount?: number
+  /** Opened from a search result, so a collapsed group shows its questions. */
+  reveal?: boolean
   children: ReactNode
 }) {
   const [open, setOpen] = useState(true)
   const format = answerFormatLabel(group.format)
+
+  useEffect(() => {
+    if (reveal) setOpen(true)
+  }, [reveal])
   return (
     <section className="overflow-hidden rounded-2xl border border-[#C42759]/55 bg-[#19090F]">
       <header
@@ -46,6 +56,16 @@ export function GroupCard({
             aria-label="Group name"
             className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1 py-0.5 text-xs font-semibold text-[#C42759] outline-none transition-colors hover:border-[#C42759]/30 focus:border-[#C42759]/60"
           />
+          {!open && searchMatchCount > 0 && (
+            <span
+              title={`${searchMatchCount} matching ${searchMatchCount === 1 ? 'question' : 'questions'} in this group`}
+              aria-label={`${searchMatchCount} search ${searchMatchCount === 1 ? 'match' : 'matches'} in collapsed group`}
+              className="inline-flex flex-none items-center gap-1 rounded-md border border-[#22D3EE]/35 bg-[#22D3EE]/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#22D3EE]"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-[#22D3EE]" />
+              {searchMatchCount}
+            </span>
+          )}
           <span className="flex flex-none items-center gap-1.5 whitespace-nowrap text-[10px] leading-none text-[#D8D6D7]/70">
             <Badge tone="brand" className="border-[#C42759]/35 bg-[#C42759]/10 text-[#C42759]">
               {count} questions

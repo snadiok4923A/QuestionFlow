@@ -16,6 +16,7 @@ import {
   FileText,
   Filter as FilterIcon,
   Layers,
+  List,
   ListChecks,
   Plus,
   RefreshCw,
@@ -32,6 +33,7 @@ import { Button, Card, Chip, EmptyState, Input, Modal, Textarea } from './ui'
 import { QuestionCard } from './questions/QuestionCard'
 import { GroupCard } from './questions/GroupCard'
 import { PromptBlockCard, PromptSlot } from './questions/PromptBlock'
+import { SearchResultsWindow } from './questions/SearchResultsWindow'
 import { FormatPicker, PromptEditor } from './questions/PromptEditor'
 import { DocumentPreview } from './DocumentPreview'
 import {
@@ -43,6 +45,7 @@ import {
 } from '../lib/marquee'
 import { orderPromptBlocks } from '../lib/promptBlocks'
 import { formatQuickSelection, parseQuickSelection } from '../lib/quickSelect'
+import { matchesQuery, tokenizeQuery } from '../lib/search'
 import type { AnswerFormat, PromptBlock, Question, QuestionGroup } from '../types'
 
 type Filter = 'all' | 'selected' | 'review' | 'duplicates' | 'unanswered'
@@ -101,6 +104,7 @@ function ToolButton({
   active = false,
   disabled = false,
   danger = false,
+  tone = 'brand',
   title,
 }: {
   icon: ReactNode
@@ -109,6 +113,7 @@ function ToolButton({
   active?: boolean
   disabled?: boolean
   danger?: boolean
+  tone?: 'brand' | 'cyan'
   title?: string
 }) {
   return (
@@ -121,7 +126,11 @@ function ToolButton({
       className={cn(
         'flex w-full cursor-pointer flex-col items-center gap-1 rounded-lg px-0.5 py-1.5 text-[9px] leading-none transition-colors duration-150',
         'disabled:pointer-events-none disabled:opacity-30',
-        active ? 'bg-brand/15 text-brand-soft' : 'text-ink-3 hover:bg-elevated hover:text-ink',
+        active
+          ? tone === 'cyan'
+            ? 'bg-[#22D3EE]/10 text-[#22D3EE]'
+            : 'bg-brand/15 text-brand-soft'
+          : 'text-ink-3 hover:bg-elevated hover:text-ink',
         danger && !active && 'hover:text-brand-soft',
       )}
     >
@@ -164,6 +173,8 @@ export function QuestionsView() {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
   const [panel, setPanel] = useState<'search' | 'filter' | null>(null)
+  const [resultsOpen, setResultsOpen] = useState(false)
+  const [revealId, setRevealId] = useState<string | null>(null)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [overIndex, setOverIndex] = useState<number | null>(null)
   const [splitTarget, setSplitTarget] = useState<Question | null>(null)
@@ -189,10 +200,9 @@ export function QuestionsView() {
   const modeRef = useRef<Mode>('normal')
   const pickedRef = useRef<Set<string>>(new Set())
 
+  /* Search never filters the list; it only marks matching questions. */
   const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase()
     return questions.filter((question) => {
-      if (needle && !question.text.toLowerCase().includes(needle)) return false
       switch (filter) {
         case 'selected':
           return question.selected
@@ -206,7 +216,22 @@ export function QuestionsView() {
           return true
       }
     })
-  }, [questions, query, filter])
+  }, [questions, filter])
+
+  /** Questions with a Cyan outline, in list order. The results window uses the same set. */
+  const searchMatches = useMemo(() => {
+    const tokens = tokenizeQuery(query)
+    if (!tokens.length) return []
+    const positions = new Map(questions.map((question, index) => [question.id, index]))
+    return filtered
+      .filter((question) => matchesQuery(question.text, tokens))
+      .map((question) => ({ question, position: positions.get(question.id) ?? 0 }))
+  }, [filtered, questions, query])
+
+  const searchMatchIds = useMemo(
+    () => new Set(searchMatches.map((match) => match.question.id)),
+    [searchMatches],
+  )
 
   /** The visible list order is the numbering for the quick selection input. */
   const quickQuestionIds = useMemo(() => filtered.map((q) => q.id), [filtered])
@@ -380,6 +405,23 @@ export function QuestionsView() {
   }
   const frameRef = useRef(runFrame)
   frameRef.current = runFrame
+
+  /** Closes the results window, then scrolls to the question's original card. */
+  const showSearchResult = (id: string) => {
+    setResultsOpen(false)
+    setRevealId(id)
+  }
+
+  useEffect(() => {
+    if (!revealId) return
+    // The short wait lets a collapsed group open before the card is located.
+    const timer = window.setTimeout(() => {
+      const card = listRef.current?.querySelector<HTMLElement>(`[data-qf-qid="${revealId}"]`)
+      card?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setRevealId(null)
+    }, 30)
+    return () => window.clearTimeout(timer)
+  }, [revealId])
 
   const togglePicked = (id: string) => {
     const next = new Set(pickedRef.current)
@@ -642,10 +684,26 @@ export function QuestionsView() {
                 onClick={startPromptMode}
                 title="Add instructions between questions"
               />
+              {query.trim() !== '' && (
+                <button
+                  type="button"
+                  onClick={() => setResultsOpen(true)}
+                  aria-label={`Open search results, ${searchMatches.length} matching ${searchMatches.length === 1 ? 'question' : 'questions'}`}
+                  title={`${searchMatches.length} search ${searchMatches.length === 1 ? 'result' : 'results'}`}
+                  className="flex w-full cursor-pointer flex-col items-center gap-0.5 rounded-lg border border-[#22D3EE]/35 bg-[#22D3EE]/10 px-0.5 py-1 leading-none text-[#22D3EE] transition-colors hover:border-[#22D3EE]/60 hover:bg-[#22D3EE]/15"
+                >
+                  <span className="flex items-center gap-1">
+                    <List className="h-3 w-3" />
+                    <span className="font-mono text-[10px]">{searchMatches.length}</span>
+                  </span>
+                  <span className="text-[8px] tracking-tight">Results</span>
+                </button>
+              )}
               <ToolButton
                 icon={<Search className="h-3.5 w-3.5" />}
                 label="Search"
-                active={panel === 'search' || Boolean(query)}
+                active={panel === 'search' || Boolean(query.trim())}
+                tone="cyan"
                 disabled={mode !== 'normal'}
                 onClick={() => setPanel(panel === 'search' ? null : 'search')}
               />
@@ -734,7 +792,11 @@ export function QuestionsView() {
                   </div>
                 )}
                 <div className="flex items-center justify-between border-t border-line-soft pt-1.5 text-[10px] text-ink-3">
-                  <span>{filtered.length} shown</span>
+                  <span>
+                    {panel === 'search'
+                      ? `${searchMatches.length} ${searchMatches.length === 1 ? 'match' : 'matches'}`
+                      : `${filtered.length} shown`}
+                  </span>
                   <button
                     type="button"
                     onClick={() => {
@@ -861,6 +923,10 @@ export function QuestionsView() {
                             <GroupCard
                               group={block.group}
                               count={block.members.length}
+                              searchMatchCount={
+                                block.members.filter((member) => searchMatchIds.has(member.id)).length
+                              }
+                              reveal={Boolean(revealId) && block.members.some((member) => member.id === revealId)}
                               onUpdate={(patch) => updateGroup(block.group.id, patch)}
                               onDelete={() => deleteGroup(block.group.id)}
                               onEditPrompt={() => setPromptTarget({ kind: 'group', group: block.group })}
@@ -871,6 +937,7 @@ export function QuestionsView() {
                                   question={question}
                                   dense
                                   index={questions.findIndex((q) => q.id === question.id)}
+                                  searchMatch={searchMatchIds.has(question.id)}
                                   isActive={question.id === session.activeQuestionId}
                                   onPrompt={() => setPromptTarget({ kind: 'question', question })}
                                   onOpen={() => {
@@ -912,6 +979,7 @@ export function QuestionsView() {
                         isActive={question.id === session.activeQuestionId}
                         selectMode={inGroup}
                         groupSelected={picked.has(question.id)}
+                        searchMatch={searchMatchIds.has(question.id)}
                         isDragging={dragIndex === index}
                         isOver={overIndex === index && dragIndex !== index}
                         canMerge={questions.findIndex((q) => q.id === question.id) < questions.length - 1}
@@ -982,6 +1050,15 @@ export function QuestionsView() {
           }}
         />
       )}
+
+      <SearchResultsWindow
+        open={resultsOpen}
+        query={query}
+        results={searchMatches}
+        onQueryChange={setQuery}
+        onClose={() => setResultsOpen(false)}
+        onSelect={showSearchResult}
+      />
 
       <PromptEditor
         open={Boolean(promptTarget)}
