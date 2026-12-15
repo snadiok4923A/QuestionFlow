@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { edgeScrollSpeed, intersects, rectFromPoints, selectInRect } from './marquee'
+import {
+  accumulateSelection,
+  edgeScrollSpeed,
+  intersects,
+  rectFromPoints,
+  selectInRect,
+} from './marquee'
 
 describe('marquee rectangle', () => {
   it('builds a positive rectangle in every drag direction', () => {
@@ -23,6 +29,22 @@ describe('marquee rectangle', () => {
     ]
     expect(selectInRect(boxes, rectFromPoints(50, 35, 60, 70))).toEqual(['a', 'b'])
     expect(selectInRect(boxes, rectFromPoints(0, 0, 0, 300))).toEqual(['a', 'b', 'c'])
+  })
+
+  it('keeps every card a drag touched, even after it scrolls away', () => {
+    const touched = new Set<string>()
+    const step1 = accumulateSelection(['base'], touched, ['a', 'b', 'c'])
+    expect([...step1].sort()).toEqual(['a', 'b', 'base', 'c'])
+    // The box moved on and no card intersects now: nothing is dropped.
+    const step2 = accumulateSelection(['base'], touched, [])
+    expect([...step2].sort()).toEqual(['a', 'b', 'base', 'c'])
+  })
+
+  it('adds to the selection a previous drag left behind', () => {
+    const touched = new Set<string>()
+    const before = accumulateSelection([], touched, ['a', 'b'])
+    const after = accumulateSelection(before, new Set<string>(), ['c'])
+    expect([...after].sort()).toEqual(['a', 'b', 'c'])
   })
 
   it('keeps the pointer inside the middle of the viewport still', () => {

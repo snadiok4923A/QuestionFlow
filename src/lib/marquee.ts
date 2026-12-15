@@ -33,6 +33,22 @@ export function selectInRect(
   return boxes.filter((box) => intersects(marquee, box.rect)).map((box) => box.id)
 }
 
+/**
+ * The selection for one drag gesture: everything selected before the drag plus
+ * every card the box has touched so far. A card that later scrolls out of the
+ * way stays in the result, because the touched set only grows.
+ */
+export function accumulateSelection(
+  base: Iterable<string>,
+  touched: Set<string>,
+  hits: Iterable<string>,
+): Set<string> {
+  for (const id of hits) touched.add(id)
+  const next = new Set(base)
+  for (const id of touched) next.add(id)
+  return next
+}
+
 /** Vertical scroll speed for a pointer. Zero means "do not scroll". */
 export function edgeScrollSpeed(
   pointerY: number,

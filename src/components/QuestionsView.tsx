@@ -34,8 +34,15 @@ import { GroupCard } from './questions/GroupCard'
 import { PromptBlockCard, PromptSlot } from './questions/PromptBlock'
 import { FormatPicker, PromptEditor } from './questions/PromptEditor'
 import { DocumentPreview } from './DocumentPreview'
-import { edgeScrollSpeed, rectFromPoints, selectInRect, type Rect } from '../lib/marquee'
+import {
+  accumulateSelection,
+  edgeScrollSpeed,
+  rectFromPoints,
+  selectInRect,
+  type Rect,
+} from '../lib/marquee'
 import { orderPromptBlocks } from '../lib/promptBlocks'
+import { formatQuickSelection, parseQuickSelection } from '../lib/quickSelect'
 import type { AnswerFormat, PromptBlock, Question, QuestionGroup } from '../types'
 
 type Filter = 'all' | 'selected' | 'review' | 'duplicates' | 'unanswered'
@@ -174,11 +181,13 @@ export function QuestionsView() {
   const [mode, setMode] = useState<Mode>('normal')
   /* Temporary group selection. It never touches the queue's own selection. */
   const [picked, setPicked] = useState<Set<string>>(() => new Set())
+  const [quickText, setQuickText] = useState('')
   const [marquee, setMarquee] = useState<Rect | null>(null)
 
   const listRef = useRef<HTMLOListElement | null>(null)
   const dragRef = useRef<DragState | null>(null)
   const modeRef = useRef<Mode>('normal')
+  const pickedRef = useRef<Set<string>>(new Set())
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -198,6 +207,13 @@ export function QuestionsView() {
       }
     })
   }, [questions, query, filter])
+
+  /** The visible list order is the numbering for the quick selection input. */
+  const quickQuestionIds = useMemo(() => filtered.map((q) => q.id), [filtered])
+  const quickTargets = useMemo(
+    () => filtered.map((q) => (q.groupId ? null : q.id)),
+    [filtered],
+  )
 
   const selected = questions.filter((q) => q.selected)
   const selectedIds = selected.map((q) => q.id)
@@ -263,29 +279,52 @@ export function QuestionsView() {
     return slots
   }, [questions, filtered, promptBlocks])
 
+  /** Updates the group selection. The text mirrors it unless the input is being typed in. */
+  const commitPicked = (
+    next: Set<string>,
+    text = formatQuickSelection(quickQuestionIds, next),
+  ) => {
+    pickedRef.current = next
+    setPicked(next)
+    setQuickText(text)
+  }
+
+  const clearPicked = () => {
+    pickedRef.current = new Set()
+    setPicked(new Set())
+    setQuickText('')
+  }
+
+  const changeQuickSelection = (value: string) => {
+    const next = parseQuickSelection(value, quickTargets)
+    pickedRef.current = next
+    setPicked(next)
+    setQuickText(value)
+  }
+
   const exitMode = () => {
     cancelMarquee()
-    setPicked(new Set())
+    clearPicked()
     setPanel(null)
     setMode('normal')
   }
 
   const startGroupMode = () => {
     cancelMarquee()
-    setPicked(new Set())
+    clearPicked()
     setPanel(null)
     setMode('group')
   }
 
   const startPromptMode = () => {
     cancelMarquee()
-    setPicked(new Set())
+    clearPicked()
     setPanel(null)
     setMode('prompt')
   }
 
   const finishGroup = () => {
-    const ids = questions.filter((q) => picked.has(q.id) && !q.groupId).map((q) => q.id)
+    const ids = questions.filter((q) => pickedRef.current.has(q.id) && !q.groupId).map((q) => q.id)
     if (ids.length < 2) return
     exitMode()
     createGroup(ids)
@@ -307,12 +346,13 @@ export function QuestionsView() {
       .filter((box) => box.id)
     const ids = selectInRect(boxes, rect)
     if (drag.mode === 'group') {
-      const next = new Set(drag.base)
-      // A grouped question is already in a group, so it stays out of a new one.
-      for (const id of ids) {
-        if (!questions.find((question) => question.id === id)?.groupId) next.add(id)
-      }
-      setPicked((previous) => (sameSet(previous, next) ? previous : next))
+      // A card the box ever touched stays in the drag's own set, so it is not
+      // dropped when the box moves on or the card scrolls away.
+      const usable = ids.filter(
+        (id) => !questions.find((question) => question.id === id)?.groupId,
+      )
+      const next = accumulateSelection(drag.base, drag.applied, usable)
+      if (!sameSet(pickedRef.current, next)) commitPicked(next)
     } else {
       const fresh = ids.filter((id) => !drag.applied.has(id))
       if (fresh.length) {
@@ -341,6 +381,13 @@ export function QuestionsView() {
   const frameRef = useRef(runFrame)
   frameRef.current = runFrame
 
+  const togglePicked = (id: string) => {
+    const next = new Set(pickedRef.current)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    commitPicked(next)
+  }
+
   const startMarquee = (event: ReactMouseEvent<HTMLOListElement>) => {
     if (event.button !== 0) return
     const cell = (event.target as HTMLElement).closest('[data-qf-qid]') as HTMLElement | null
@@ -350,12 +397,7 @@ export function QuestionsView() {
       // In Group Mode a plain click only selects or deselects the card.
       if (!inGroup || !id) return
       event.preventDefault()
-      setPicked((previous) => {
-        const next = new Set(previous)
-        if (next.has(id)) next.delete(id)
-        else next.add(id)
-        return next
-      })
+      togglePicked(id)
       return
     }
 
@@ -363,7 +405,7 @@ export function QuestionsView() {
     if (dragRef.current) cancelMarquee()
     const base =
       mode === 'group'
-        ? new Set(picked)
+        ? new Set(pickedRef.current)
         : new Set(questions.filter((question) => question.selected).map((question) => question.id))
     dragRef.current = {
       mode: mode === 'group' ? 'group' : 'normal',
@@ -379,15 +421,6 @@ export function QuestionsView() {
     }
     document.body.style.userSelect = 'none'
     dragRef.current.frame = requestAnimationFrame(() => frameRef.current())
-  }
-
-  const togglePicked = (id: string) => {
-    setPicked((previous) => {
-      const next = new Set(previous)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
   }
 
   const endMarquee = () => {
@@ -413,7 +446,7 @@ export function QuestionsView() {
     if (drag.mode === 'normal') {
       if (drag.applied.size) setSelected([...drag.applied], false)
     } else {
-      setPicked(drag.base)
+      commitPicked(new Set(drag.base))
     }
   }
 
@@ -743,18 +776,31 @@ export function QuestionsView() {
 
           <div className="min-w-0 flex-1 space-y-2">
             {mode !== 'normal' && (
-              <div className="sticky top-2 z-20 flex items-center gap-2 rounded-xl border border-brand/30 bg-[#0b0709]/95 px-3 py-2 backdrop-blur-md animate-rise">
-                <span className="text-[11px] font-medium text-ink">
-                  {inGroup ? (
-                    <>
+              <div className="sticky top-2 z-20 flex flex-wrap items-center gap-2 rounded-xl border border-brand/30 bg-[#0b0709]/95 px-3 py-2 backdrop-blur-md animate-rise">
+                {inGroup ? (
+                  <>
+                    <span className="whitespace-nowrap text-[11px] font-medium text-ink">
                       {picked.size} <span className="font-normal text-ink-3">selected</span>
-                    </>
-                  ) : (
-                    'Prompt mode'
-                  )}
-                </span>
-                {inGroup && picked.size < 2 && (
-                  <span className="text-[10px] text-ink-3">Shift-drag to select</span>
+                    </span>
+                    <input
+                      type="text"
+                      value={quickText}
+                      onChange={(event) => changeQuickSelection(event.target.value)}
+                      placeholder="e.g. 1-10, 12, 15"
+                      aria-label="Quick select questions by list position"
+                      autoComplete="off"
+                      spellCheck={false}
+                      style={{ outline: 'none' }}
+                      className="h-7 w-44 shrink-0 rounded-lg border border-line bg-black px-2 text-[11px] text-ink placeholder:text-ink-3 transition-colors focus:border-[#C42759]"
+                    />
+                    {picked.size < 2 && (
+                      <span className="hidden text-[10px] text-ink-3 sm:inline">
+                        Shift-drag or click cards
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-[11px] font-medium text-ink">Prompt mode</span>
                 )}
                 <span className="ml-auto flex items-center gap-1.5">
                   <Button size="sm" variant="ghost" onClick={exitMode}>
