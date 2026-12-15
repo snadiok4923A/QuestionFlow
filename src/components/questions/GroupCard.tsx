@@ -26,22 +26,32 @@ export function GroupCard({
   const [open, setOpen] = useState(true)
   const format = answerFormatLabel(group.format)
   return (
-    <section className="overflow-hidden rounded-2xl border border-brand/25 bg-[#0b0709]">
-      <header className="space-y-2.5 border-b border-brand/15 bg-brand/[0.05] px-3 py-2.5">
+    <section className="overflow-hidden rounded-2xl border border-[#C42759]/55 bg-[#19090F]">
+      <header
+        className={cn(
+          'space-y-2 bg-[#300D1A] px-3 py-2.5',
+          open && 'border-b border-[#C42759]/20',
+        )}
+      >
         <div className="flex items-center gap-2">
           <IconButton label={open ? 'Collapse group' : 'Expand group'} onClick={() => setOpen(!open)}>
             {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           </IconButton>
-          <span className="flex h-6 w-6 flex-none items-center justify-center rounded-lg border border-brand/30 bg-brand/15 text-brand-soft">
+          <span className="flex h-6 w-6 flex-none items-center justify-center rounded-lg border border-[#C42759]/40 bg-[#19090F] text-[#C42759]">
             <Layers className="h-3 w-3" />
           </span>
           <input
             value={group.name}
             onChange={(event) => onUpdate({ name: event.target.value })}
             aria-label="Group name"
-            className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1 py-0.5 text-xs font-semibold text-ink outline-none transition-colors hover:border-line focus:border-brand/50"
+            className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1 py-0.5 text-xs font-semibold text-[#C42759] outline-none transition-colors hover:border-[#C42759]/30 focus:border-[#C42759]/60"
           />
-          <Badge tone="brand">{count} in one send</Badge>
+          <span className="flex flex-none items-center gap-1.5 whitespace-nowrap text-[10px] leading-none text-[#D8D6D7]/70">
+            <Badge tone="brand" className="border-[#C42759]/35 bg-[#C42759]/10 text-[#C42759]">
+              {count} questions
+            </Badge>
+            <span>one send</span>
+          </span>
           {format && <Badge tone="neutral">{format}</Badge>}
           <IconButton
             label="Group prompt and format"
@@ -54,7 +64,7 @@ export function GroupCard({
             type="button"
             onClick={onDelete}
             title="Ungroup these questions"
-            className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[10px] text-ink-3 transition-colors hover:bg-elevated hover:text-brand-soft"
+            className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[10px] text-ink-3 transition-colors hover:bg-[#19090F] hover:text-brand-soft"
           >
             <Ungroup className="h-3 w-3" />
             Ungroup
@@ -83,7 +93,11 @@ export function GroupCard({
           </>
         )}
       </header>
-      {open && <div className="space-y-1.5 p-2">{children}</div>}
+      {open && (
+        <div className="p-2.5">
+          <div className="ml-1 space-y-2 border-l-2 border-[#C42759] py-0.5 pl-3 pr-1">{children}</div>
+        </div>
+      )}
     </section>
   )
 }

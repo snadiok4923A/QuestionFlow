@@ -856,7 +856,7 @@ export function QuestionsView() {
                   if (block.kind === 'group') {
                     return (
                       <Fragment key={`group-${block.group.id}`}>
-                        <li>
+                        <li className="py-1.5">
                           <div className={inGroup ? 'pointer-events-none opacity-60' : undefined}>
                             <GroupCard
                               group={block.group}
@@ -885,7 +885,7 @@ export function QuestionsView() {
                                 />
                               ))}
                               {block.members.length < 2 && (
-                                <p className="px-2 pb-1 text-[10px] text-ink-3">
+                                <p className="py-1 pl-1 text-[10px] text-ink-3">
                                   Add a second question to this group to send them together.
                                 </p>
                               )}

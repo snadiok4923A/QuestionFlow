@@ -98,7 +98,9 @@ export function QuestionCard({
       onDrop={onDrop}
       className={cn(
         'group relative flex gap-2.5 rounded-xl border transition-all duration-150',
-        dense ? 'border-line-soft bg-app/60 p-2.5' : 'border-line bg-surface p-3',
+        dense
+          ? 'border-[#2a121b] bg-[#100C0E] p-2.5 text-[#D8D6D7]'
+          : 'border-line bg-surface p-3',
         selectMode
           ? groupSelected
             ? 'border-brand/60 bg-brand/[0.09] ring-1 ring-brand/25'
@@ -196,7 +198,10 @@ export function QuestionCard({
           </div>
         ) : (
           <p
-            className="cursor-text text-[13px] leading-relaxed text-ink"
+            className={cn(
+              'cursor-text text-[13px] leading-relaxed',
+              dense ? 'text-[#D8D6D7]' : 'text-ink',
+            )}
             onDoubleClick={startEdit}
             title="Double-click to edit"
           >
