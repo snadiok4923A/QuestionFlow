@@ -427,6 +427,10 @@ export interface AppContextValue {
   deletePromptBlock: (id: string) => void
   movePromptBlock: (id: string, direction: -1 | 1) => void
   createGroup: (ids: string[]) => void
+  /** Search shortcut: start a new group with one question and an automatic name. */
+  createGroupWithQuestion: (questionId: string) => void
+  /** Search shortcut: put one question in an existing group, moving it if needed. */
+  addQuestionToGroup: (questionId: string, groupId: string) => void
   updateGroup: (id: string, patch: Partial<QuestionGroup>) => void
   deleteGroup: (id: string) => void
   removeFromGroup: (ids: string[]) => void
@@ -1869,6 +1873,63 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [currentSession, dispatch, toast],
   )
 
+  /** Creates an automatically named group that starts with one question. */
+  const createGroupWithQuestion = useCallback(
+    (questionId: string) => {
+      const current = currentSession()
+      if (!current) return
+      if (!current.questions.some((q) => q.id === questionId)) return
+      const used = new Set(
+        (current.groups ?? []).map((item) => Number(/^Group (\d+)$/.exec(item.name)?.[1] ?? 0)),
+      )
+      let nextNumber = 1
+      while (used.has(nextNumber)) nextNumber += 1
+      const group: QuestionGroup = {
+        id: crypto.randomUUID(),
+        name: `Group ${nextNumber}`,
+        answerMode: 'separate',
+      }
+      dispatch({
+        type: 'session:patch',
+        id: current.id,
+        patch: {
+          groups: [...(current.groups ?? []), group],
+          questions: current.questions.map((q) =>
+            q.id === questionId ? { ...q, groupId: group.id } : q,
+          ),
+        },
+      })
+      toast('success', `Added to ${group.name}.`)
+    },
+    [currentSession, dispatch, toast],
+  )
+
+  /** Adds one question to an existing group. It never joins the group twice. */
+  const addQuestionToGroup = useCallback(
+    (questionId: string, groupId: string) => {
+      const current = currentSession()
+      if (!current) return
+      const question = current.questions.find((q) => q.id === questionId)
+      const group = (current.groups ?? []).find((item) => item.id === groupId)
+      if (!question || !group) return
+      if (question.groupId === groupId) {
+        toast('info', `Already in ${group.name}.`)
+        return
+      }
+      dispatch({
+        type: 'session:patch',
+        id: current.id,
+        patch: {
+          questions: current.questions.map((q) =>
+            q.id === questionId ? { ...q, groupId } : q,
+          ),
+        },
+      })
+      toast('success', question.groupId ? `Moved to ${group.name}.` : `Added to ${group.name}.`)
+    },
+    [currentSession, dispatch, toast],
+  )
+
   const updateGroup = useCallback(
     (id: string, patch: Partial<QuestionGroup>) => {
       const current = currentSession()
@@ -2099,6 +2160,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       deletePromptBlock,
       movePromptBlock,
       createGroup,
+      createGroupWithQuestion,
+      addQuestionToGroup,
       updateGroup,
       deleteGroup,
       removeFromGroup,
@@ -2164,6 +2227,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       deletePromptBlock,
       movePromptBlock,
       createGroup,
+      createGroupWithQuestion,
+      addQuestionToGroup,
       updateGroup,
       deleteGroup,
       removeFromGroup,

@@ -28,6 +28,7 @@ export function QuestionCard({
   selectMode = false,
   groupSelected = false,
   searchMatch = false,
+  searchPulse = false,
   isDragging = false,
   isOver = false,
   onDragStart,
@@ -50,6 +51,8 @@ export function QuestionCard({
   groupSelected?: boolean
   /** Current search query matches this question. */
   searchMatch?: boolean
+  /** Question just opened from search results: brief pink + cyan pulse. */
+  searchPulse?: boolean
   isDragging?: boolean
   isOver?: boolean
   onDragStart?: () => void
@@ -114,7 +117,8 @@ export function QuestionCard({
         !question.selected && !selectMode && 'opacity-55',
         isDragging && 'opacity-40',
         isOver && 'ring-1 ring-brand/60',
-        searchMatch && 'ring-1 ring-[#22D3EE]',
+        searchMatch && !searchPulse && 'ring-1 ring-[#22D3EE]',
+        searchPulse && 'qf-search-target',
         question.priority && !isActive && !selectMode && 'border-brand/25',
         selectMode && 'cursor-pointer select-none',
         !editing && !selectMode && Boolean(onDragStart) && 'cursor-grab active:cursor-grabbing',

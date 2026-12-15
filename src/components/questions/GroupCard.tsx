@@ -60,9 +60,9 @@ export function GroupCard({
             <span
               title={`${searchMatchCount} matching ${searchMatchCount === 1 ? 'question' : 'questions'} in this group`}
               aria-label={`${searchMatchCount} search ${searchMatchCount === 1 ? 'match' : 'matches'} in collapsed group`}
-              className="inline-flex flex-none items-center gap-1 rounded-md border border-[#22D3EE]/35 bg-[#22D3EE]/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#22D3EE]"
+              className="inline-flex flex-none items-center gap-1 rounded-md border border-[#C42759]/40 bg-[#C42759]/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#C42759]"
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-[#22D3EE]" />
+              <span className="h-1.5 w-1.5 rounded-full bg-[#C42759]" />
               {searchMatchCount}
             </span>
           )}

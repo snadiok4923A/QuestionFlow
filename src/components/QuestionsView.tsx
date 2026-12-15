@@ -1,12 +1,14 @@
 import {
   Fragment,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type DragEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
+  type Ref,
 } from 'react'
 import {
   ArrowRight,
@@ -104,8 +106,8 @@ function ToolButton({
   active = false,
   disabled = false,
   danger = false,
-  tone = 'brand',
   title,
+  buttonRef,
 }: {
   icon: ReactNode
   label: string
@@ -113,11 +115,12 @@ function ToolButton({
   active?: boolean
   disabled?: boolean
   danger?: boolean
-  tone?: 'brand' | 'cyan'
   title?: string
+  buttonRef?: Ref<HTMLButtonElement>
 }) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onClick}
       disabled={disabled}
@@ -126,11 +129,7 @@ function ToolButton({
       className={cn(
         'flex w-full cursor-pointer flex-col items-center gap-1 rounded-lg px-0.5 py-1.5 text-[9px] leading-none transition-colors duration-150',
         'disabled:pointer-events-none disabled:opacity-30',
-        active
-          ? tone === 'cyan'
-            ? 'bg-[#22D3EE]/10 text-[#22D3EE]'
-            : 'bg-brand/15 text-brand-soft'
-          : 'text-ink-3 hover:bg-elevated hover:text-ink',
+        active ? 'bg-brand/15 text-brand-soft' : 'text-ink-3 hover:bg-elevated hover:text-ink',
         danger && !active && 'hover:text-brand-soft',
       )}
     >
@@ -158,6 +157,8 @@ export function QuestionsView() {
     setActiveQuestion,
     reExtract,
     createGroup,
+    createGroupWithQuestion,
+    addQuestionToGroup,
     updateGroup,
     deleteGroup,
     addPromptBlock,
@@ -175,6 +176,9 @@ export function QuestionsView() {
   const [panel, setPanel] = useState<'search' | 'filter' | null>(null)
   const [resultsOpen, setResultsOpen] = useState(false)
   const [revealId, setRevealId] = useState<string | null>(null)
+  const [pulseId, setPulseId] = useState<string | null>(null)
+  const [resultsAnchor, setResultsAnchor] = useState<{ left: number; top: number } | null>(null)
+  const searchButtonRef = useRef<HTMLButtonElement | null>(null)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [overIndex, setOverIndex] = useState<number | null>(null)
   const [splitTarget, setSplitTarget] = useState<Question | null>(null)
@@ -231,6 +235,17 @@ export function QuestionsView() {
   const searchMatchIds = useMemo(
     () => new Set(searchMatches.map((match) => match.question.id)),
     [searchMatches],
+  )
+
+  /** Group names and live member counts for the search results menu. */
+  const groupSummaries = useMemo(
+    () =>
+      groups.map((group) => ({
+        id: group.id,
+        name: group.name,
+        count: questions.filter((question) => question.groupId === group.id).length,
+      })),
+    [groups, questions],
   )
 
   /** The visible list order is the numbering for the quick selection input. */
@@ -327,24 +342,33 @@ export function QuestionsView() {
     setQuickText(value)
   }
 
+  /** Turns Search off and removes its query, outlines, popup and menus. */
+  const deactivateSearch = () => {
+    setQuery('')
+    setResultsOpen(false)
+    setRevealId(null)
+    setPulseId(null)
+    setPanel(null)
+  }
+
   const exitMode = () => {
+    deactivateSearch()
     cancelMarquee()
     clearPicked()
-    setPanel(null)
     setMode('normal')
   }
 
   const startGroupMode = () => {
+    deactivateSearch()
     cancelMarquee()
     clearPicked()
-    setPanel(null)
     setMode('group')
   }
 
   const startPromptMode = () => {
+    deactivateSearch()
     cancelMarquee()
     clearPicked()
-    setPanel(null)
     setMode('prompt')
   }
 
@@ -412,16 +436,51 @@ export function QuestionsView() {
     setRevealId(id)
   }
 
+  const searchIsActive = panel === 'search' || resultsOpen || query.trim() !== ''
+
+  /** Floating Results pill: only while the Search panel is open with a query. */
+  const showFloatingResults = panel === 'search' && mode === 'normal' && query.trim() !== ''
+
+  useLayoutEffect(() => {
+    if (!showFloatingResults) return
+    const measure = () => {
+      const rect = searchButtonRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const left = rect.left
+      const top = rect.top + rect.height / 2
+      setResultsAnchor((previous) =>
+        previous && previous.left === left && previous.top === top ? previous : { left, top },
+      )
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    window.addEventListener('scroll', measure, true)
+    return () => {
+      window.removeEventListener('resize', measure)
+      window.removeEventListener('scroll', measure, true)
+    }
+  }, [showFloatingResults])
+
   useEffect(() => {
     if (!revealId) return
     // The short wait lets a collapsed group open before the card is located.
     const timer = window.setTimeout(() => {
       const card = listRef.current?.querySelector<HTMLElement>(`[data-qf-qid="${revealId}"]`)
-      card?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      if (card) {
+        card.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        setPulseId(revealId)
+      }
       setRevealId(null)
     }, 30)
     return () => window.clearTimeout(timer)
   }, [revealId])
+
+  /* The target outline pulses for about three seconds, then Cyan returns. */
+  useEffect(() => {
+    if (!pulseId) return
+    const timer = window.setTimeout(() => setPulseId(null), 3000)
+    return () => window.clearTimeout(timer)
+  }, [pulseId])
 
   const togglePicked = (id: string) => {
     const next = new Set(pickedRef.current)
@@ -665,7 +724,10 @@ export function QuestionsView() {
                 label="Select"
                 active={allFilteredSelected}
                 disabled={mode !== 'normal'}
-                onClick={() => selectAll(!allFilteredSelected)}
+                onClick={() => {
+                  if (searchIsActive) deactivateSearch()
+                  selectAll(!allFilteredSelected)
+                }}
                 title={allFilteredSelected ? 'Clear the selection' : 'Select all questions'}
               />
               <ToolButton
@@ -684,26 +746,11 @@ export function QuestionsView() {
                 onClick={startPromptMode}
                 title="Add instructions between questions"
               />
-              {query.trim() !== '' && (
-                <button
-                  type="button"
-                  onClick={() => setResultsOpen(true)}
-                  aria-label={`Open search results, ${searchMatches.length} matching ${searchMatches.length === 1 ? 'question' : 'questions'}`}
-                  title={`${searchMatches.length} search ${searchMatches.length === 1 ? 'result' : 'results'}`}
-                  className="flex w-full cursor-pointer flex-col items-center gap-0.5 rounded-lg border border-[#22D3EE]/35 bg-[#22D3EE]/10 px-0.5 py-1 leading-none text-[#22D3EE] transition-colors hover:border-[#22D3EE]/60 hover:bg-[#22D3EE]/15"
-                >
-                  <span className="flex items-center gap-1">
-                    <List className="h-3 w-3" />
-                    <span className="font-mono text-[10px]">{searchMatches.length}</span>
-                  </span>
-                  <span className="text-[8px] tracking-tight">Results</span>
-                </button>
-              )}
               <ToolButton
+                buttonRef={searchButtonRef}
                 icon={<Search className="h-3.5 w-3.5" />}
                 label="Search"
                 active={panel === 'search' || Boolean(query.trim())}
-                tone="cyan"
                 disabled={mode !== 'normal'}
                 onClick={() => setPanel(panel === 'search' ? null : 'search')}
               />
@@ -712,20 +759,31 @@ export function QuestionsView() {
                 label="Filter"
                 active={panel === 'filter' || filter !== 'all'}
                 disabled={mode !== 'normal'}
-                onClick={() => setPanel(panel === 'filter' ? null : 'filter')}
+                onClick={() => {
+                  const opening = panel !== 'filter'
+                  if (searchIsActive) deactivateSearch()
+                  setPanel(opening ? 'filter' : null)
+                }}
               />
               <ToolButton
                 icon={<Check className="h-3.5 w-3.5" />}
                 label="Review"
                 disabled={mode !== 'normal' || !selected.length}
-                onClick={() => setReviewFor(selectedIds, reviewCount === 0)}
+                onClick={() => {
+                  if (searchIsActive) deactivateSearch()
+                  setReviewFor(selectedIds, reviewCount === 0)
+                }}
                 title={reviewCount > 0 ? 'Clear the review mark' : 'Mark the selection for review'}
               />
               <ToolButton
                 icon={<Copy className="h-3.5 w-3.5" />}
                 label="Dupe"
                 disabled={mode !== 'normal'}
-                onClick={() => (duplicateCount > 0 ? removeDuplicates() : detectDuplicates())}
+                onClick={() => {
+                  if (searchIsActive) deactivateSearch()
+                  if (duplicateCount > 0) removeDuplicates()
+                  else detectDuplicates()
+                }}
                 title={
                   duplicateCount > 0
                     ? `Remove ${duplicateCount} duplicate questions`
@@ -736,19 +794,28 @@ export function QuestionsView() {
                 icon={<Plus className="h-3.5 w-3.5" />}
                 label="Add"
                 disabled={mode !== 'normal'}
-                onClick={() => setAddOpen(true)}
+                onClick={() => {
+                  if (searchIsActive) deactivateSearch()
+                  setAddOpen(true)
+                }}
               />
               <ToolButton
                 icon={<Eye className="h-3.5 w-3.5" />}
                 label="Source"
-                onClick={() => setPreviewOpen(true)}
+                onClick={() => {
+                  if (searchIsActive) deactivateSearch()
+                  setPreviewOpen(true)
+                }}
               />
               <ToolButton
                 icon={<Trash2 className="h-3.5 w-3.5" />}
                 label="Delete"
                 danger
                 disabled={mode !== 'normal' || !selected.length}
-                onClick={deleteSelected}
+                onClick={() => {
+                  if (searchIsActive) deactivateSearch()
+                  deleteSelected()
+                }}
                 title={`Delete ${selected.length} selected questions`}
               />
             </div>
@@ -938,6 +1005,7 @@ export function QuestionsView() {
                                   dense
                                   index={questions.findIndex((q) => q.id === question.id)}
                                   searchMatch={searchMatchIds.has(question.id)}
+                                  searchPulse={pulseId === question.id}
                                   isActive={question.id === session.activeQuestionId}
                                   onPrompt={() => setPromptTarget({ kind: 'question', question })}
                                   onOpen={() => {
@@ -980,6 +1048,7 @@ export function QuestionsView() {
                         selectMode={inGroup}
                         groupSelected={picked.has(question.id)}
                         searchMatch={searchMatchIds.has(question.id)}
+                        searchPulse={pulseId === question.id}
                         isDragging={dragIndex === index}
                         isOver={overIndex === index && dragIndex !== index}
                         canMerge={questions.findIndex((q) => q.id === question.id) < questions.length - 1}
@@ -1024,7 +1093,14 @@ export function QuestionsView() {
                     : 'Shift-drag to marquee select · drag a card to reorder'}
               </span>
               <span className="flex items-center gap-1">
-                <Button size="sm" variant="ghost" onClick={() => setAddOpen(true)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    if (searchIsActive) deactivateSearch()
+                    setAddOpen(true)
+                  }}
+                >
                   <Plus className="h-3 w-3" />
                   Add
                 </Button>
@@ -1051,13 +1127,37 @@ export function QuestionsView() {
         />
       )}
 
+      {showFloatingResults && resultsAnchor && (
+        <button
+          type="button"
+          onClick={() => setResultsOpen(true)}
+          aria-label={`Open search results, ${searchMatches.length} matching ${searchMatches.length === 1 ? 'question' : 'questions'}`}
+          title={`${searchMatches.length} search ${searchMatches.length === 1 ? 'result' : 'results'}`}
+          style={{
+            left: resultsAnchor.left - 8,
+            top: resultsAnchor.top,
+            transform: 'translate(-100%, -50%)',
+          }}
+          className="fixed z-30 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border border-[#C42759]/50 bg-[#0a0507]/95 px-2.5 text-[#C42759] shadow-[0_8px_22px_-12px_rgba(196,39,89,0.9)] backdrop-blur-md transition-colors hover:border-[#C42759] hover:bg-[#19090F] animate-fade-in"
+        >
+          <List className="h-3 w-3" />
+          <span className="font-mono text-[10px] font-medium leading-none">
+            {searchMatches.length}
+          </span>
+          <span className="text-[9px] font-medium leading-none tracking-tight">Results</span>
+        </button>
+      )}
+
       <SearchResultsWindow
         open={resultsOpen}
         query={query}
         results={searchMatches}
+        groups={groupSummaries}
         onQueryChange={setQuery}
         onClose={() => setResultsOpen(false)}
         onSelect={showSearchResult}
+        onAddToNewGroup={createGroupWithQuestion}
+        onAddToGroup={addQuestionToGroup}
       />
 
       <PromptEditor
