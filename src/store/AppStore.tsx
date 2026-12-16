@@ -25,7 +25,7 @@ import {
   type ViewId,
 } from '../types'
 import { loadSessions, saveFile, saveSessions, deleteSession as deleteSessionRow } from '../lib/db'
-import { applyTheme, loadSettings, saveSettings } from '../lib/settings'
+import { applyFontScale, applyTheme, loadSettings, saveSettings } from '../lib/settings'
 import { extractQuestionsSmart } from '../lib/extract/smart'
 import { findDuplicateGroups } from '../lib/extract/duplicates'
 import { parseFile, textToPages, type ParseProgress } from '../lib/document/parse'
@@ -486,6 +486,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ;(async () => {
       const settings = { ...DEFAULT_SETTINGS, ...loadSettings() }
       applyTheme(settings.theme)
+      applyFontScale(settings.fontScale)
       let sessions: Session[] = []
       try {
         sessions = await loadSessions()
@@ -538,6 +539,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!state.ready) return
     applyTheme(state.settings.theme)
+    applyFontScale(state.settings.fontScale)
     saveSettings(state.settings)
     const timer = setTimeout(() => {
       saveSessions(state.sessions).catch(() => undefined)

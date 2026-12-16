@@ -1,7 +1,6 @@
 import { useMemo } from 'react'
 import {
   AlertTriangle,
-  ArrowRight,
   Check,
   Layers,
   ListChecks,
@@ -64,10 +63,6 @@ export function QueueView() {
             {progress.completed}/{progress.total} answered · {left} left
           </p>
         </div>
-        <Button size="sm" variant="ghost" onClick={() => setView('answers')}>
-          Answers
-          <ArrowRight className="h-3.5 w-3.5" />
-        </Button>
       </div>
 
       <div className="rounded-2xl border border-line bg-surface p-3.5">

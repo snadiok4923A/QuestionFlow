@@ -33,6 +33,34 @@
 :root {
   color-scheme: dark;
   --qf-scroll: rgba(255, 255, 255, 0.14);
+  --qf-font-scale: 1;
+
+  /* Named text sizes follow the font size setting. Spacing and widths do not. */
+  --text-xs: calc(0.75rem * var(--qf-font-scale));
+  --text-sm: calc(0.875rem * var(--qf-font-scale));
+  --text-base: calc(1rem * var(--qf-font-scale));
+  --text-lg: calc(1.125rem * var(--qf-font-scale));
+  --text-xl: calc(1.25rem * var(--qf-font-scale));
+  --text-2xl: calc(1.5rem * var(--qf-font-scale));
+  --text-3xl: calc(1.875rem * var(--qf-font-scale));
+  --text-4xl: calc(2.25rem * var(--qf-font-scale));
+}
+
+/* Pixel-sized text utilities also follow the font size setting. */
+[class~='text-[9px]'] {
+  font-size: calc(9px * var(--qf-font-scale));
+}
+[class~='text-[10px]'] {
+  font-size: calc(10px * var(--qf-font-scale));
+}
+[class~='text-[11px]'] {
+  font-size: calc(11px * var(--qf-font-scale));
+}
+[class~='text-[12px]'] {
+  font-size: calc(12px * var(--qf-font-scale));
+}
+[class~='text-[13px]'] {
+  font-size: calc(13px * var(--qf-font-scale));
 }
 
 html,
@@ -46,6 +74,7 @@ body {
   background-color: var(--color-app);
   color: var(--color-ink);
   font-family: var(--font-sans);
+  font-size: calc(1rem * var(--qf-font-scale));
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -183,7 +212,7 @@ body {
 
 /* Rendered answer content */
 .answer-prose {
-  font-size: 0.875rem;
+  font-size: calc(0.875rem * var(--qf-font-scale));
   line-height: 1.7;
   color: var(--color-ink);
   overflow-wrap: anywhere;
@@ -199,13 +228,13 @@ body {
   margin-top: 1.1em;
 }
 .answer-prose h1 {
-  font-size: 1.05rem;
+  font-size: calc(1.05rem * var(--qf-font-scale));
 }
 .answer-prose h2 {
-  font-size: 0.9875rem;
+  font-size: calc(0.9875rem * var(--qf-font-scale));
 }
 .answer-prose h3 {
-  font-size: 0.9125rem;
+  font-size: calc(0.9125rem * var(--qf-font-scale));
   color: var(--color-ink-2);
 }
 .answer-prose strong {

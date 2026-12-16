@@ -7,7 +7,6 @@ import { BottomBar } from './components/BottomBar'
 import { UploadView } from './components/UploadView'
 import { QuestionsView } from './components/QuestionsView'
 import { QueueView } from './components/QueueView'
-import { AnswersView } from './components/AnswersView'
 import { HistoryView } from './components/HistoryView'
 import { SettingsView } from './components/SettingsView'
 import { AnswerPanel } from './components/AnswerPanel'
@@ -45,8 +44,6 @@ export default function App() {
         return <QuestionsView />
       case 'queue':
         return <QueueView />
-      case 'answers':
-        return <AnswersView onExport={() => setExportOpen(true)} />
       case 'history':
         return <HistoryView />
       case 'settings':

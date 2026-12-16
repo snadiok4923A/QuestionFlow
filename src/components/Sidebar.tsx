@@ -3,7 +3,6 @@ import {
   History,
   Layers,
   ListChecks,
-  MessagesSquare,
   Plus,
   Settings,
   X,
@@ -17,7 +16,6 @@ const NAV: Array<{ id: ViewId; label: string; icon: LucideIcon }> = [
   { id: 'upload', label: 'Upload', icon: FileUp },
   { id: 'questions', label: 'Questions', icon: ListChecks },
   { id: 'queue', label: 'Run', icon: Layers },
-  { id: 'answers', label: 'Answers', icon: MessagesSquare },
   { id: 'history', label: 'Sessions', icon: History },
   { id: 'settings', label: 'Settings', icon: Settings },
 ]
@@ -76,12 +74,7 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
         <nav className="mt-3 flex-1 space-y-0.5 overflow-y-auto px-2" aria-label="Views">
           {NAV.map((item) => {
             const active = state.view === item.id
-            const count =
-              item.id === 'questions'
-                ? questionCount
-                : item.id === 'answers'
-                  ? progress.completed
-                  : undefined
+            const count = item.id === 'questions' ? questionCount : undefined
             return (
               <button
                 key={item.id}

@@ -2,7 +2,6 @@ export type ViewId =
   | 'upload'
   | 'questions'
   | 'queue'
-  | 'answers'
   | 'history'
   | 'settings'
 
@@ -235,9 +234,14 @@ export interface Session {
   autoPendingId?: string
 }
 
+export const FONT_SCALES = [90, 100, 110, 125, 150] as const
+export type FontScale = (typeof FONT_SCALES)[number]
+
 export interface AppSettings {
   ocrLang: string
   theme: 'dark' | 'light'
+  /** Text size in percent. 100 is the default. */
+  fontScale: FontScale
   /**
    * When on, an explicit ChatGPT conversation-length notice lets one approved
    * run continue in a new conversation. Usage and rate limits always pause.
@@ -266,6 +270,7 @@ export const DEFAULT_INSTRUCTIONS: InstructionConfig = {
 export const DEFAULT_SETTINGS: AppSettings = {
   ocrLang: 'eng',
   theme: 'dark',
+  fontScale: 100,
   autoRollover: false,
 }
 

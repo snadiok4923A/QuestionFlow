@@ -5,9 +5,10 @@ import {
   RotateCcw,
   Settings,
   ShieldCheck,
+  Type,
 } from 'lucide-react'
 import { useApp } from '../store/AppStore'
-import { DEFAULT_INSTRUCTIONS } from '../types'
+import { DEFAULT_INSTRUCTIONS, FONT_SCALES } from '../types'
 import { Badge, Button, Card, Field, Input, SectionTitle, Select, Textarea, Toggle } from './ui'
 import { ExtensionBadge } from './ExtensionStatus'
 
@@ -24,6 +25,72 @@ export function SettingsView() {
         title="Settings"
         description="Saved automatically."
       />
+
+      <Card
+        title="Appearance"
+        subtitle="Text size for all readable text."
+        action={
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={settings.fontScale === 100}
+            onClick={() => updateSettings({ fontScale: 100 })}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Reset to default
+          </Button>
+        }
+      >
+        <div className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <span className="flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
+              <Type className="h-3.5 w-3.5 text-brand-soft" />
+              Font size
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Font size"
+              className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-line bg-app p-1"
+            >
+              {FONT_SCALES.map((scale) => {
+                const active = settings.fontScale === scale
+                return (
+                  <button
+                    key={scale}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => updateSettings({ fontScale: scale })}
+                    className={
+                      active
+                        ? 'rounded-lg border border-brand/50 bg-brand/15 px-2.5 py-1.5 text-[11px] font-medium text-ink transition-colors'
+                        : 'rounded-lg border border-transparent px-2.5 py-1.5 text-[11px] text-ink-3 transition-colors hover:bg-elevated hover:text-ink'
+                    }
+                  >
+                    {scale}%
+                    {scale === 100 && (
+                      <span className="ml-1 text-[9px] text-ink-3">Default</span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-line bg-app/50 px-3.5 py-3">
+            <p className="text-[10px] uppercase tracking-wider text-ink-3">Preview</p>
+            <p className="mt-1.5 text-[13px] leading-relaxed break-words text-ink">
+              Explain the difference between a process and a thread.
+            </p>
+            <p className="mt-1 text-[11px] leading-relaxed break-words text-brand-soft/90">
+              Prompt: Answer as a 5-mark question. Use simple English.
+            </p>
+            <p className="mt-1 text-[10px] text-ink-3">
+              Labels, buttons and navigation use the same size.
+            </p>
+          </div>
+        </div>
+      </Card>
 
       <Card
         title="Answer instructions"
