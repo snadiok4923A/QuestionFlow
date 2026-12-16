@@ -33,6 +33,11 @@ import { firstActionableId, nextActionableId, nextSelectedId, previousSelectedId
 import { buildGroupPrompt, buildQuestionPrompt } from '../lib/prompt'
 import { activePromptBlock, orderPromptBlocks, promptBlockText } from '../lib/promptBlocks'
 import {
+  removeQuestionsFromSession,
+  restoreDeletedQuestions,
+  type DeleteUndo,
+} from '../lib/questionSelection'
+import {
   fetchExtensionStatus,
   fillWithExtension,
   postSiteState,
@@ -179,6 +184,8 @@ interface AppState {
   parse: ParseState | null
   extracting: boolean
   extension: ExtensionInfo
+  /** One-level undo record for the most recent question deletion. */
+  lastDelete: DeleteUndo | null
 }
 
 type Action =
@@ -196,9 +203,10 @@ type Action =
   | { type: 'question:append'; sessionId: string; id: string; chunk: string }
   | { type: 'question:add'; sessionId: string; question: Question }
   | { type: 'question:delete'; sessionId: string; ids: string[] }
+  | { type: 'question:undoDelete' }
   | { type: 'question:replace'; sessionId: string; id: string; questions: Question[] }
   | { type: 'question:reorder'; sessionId: string; from: number; to: number }
-  | { type: 'questions:selectAll'; sessionId: string; selected: boolean }
+  | { type: 'questions:selectAll'; sessionId: string; selected: boolean; ids?: string[] }
   | { type: 'questions:setSelected'; sessionId: string; ids: string[]; selected: boolean }
   | { type: 'parse'; parse: ParseState | null }
   | { type: 'extracting'; value: boolean }
@@ -257,7 +265,7 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, sessions, activeId: nextActive, view: 'upload' }
     }
     case 'session:active':
-      return { ...state, activeId: action.id, view: 'upload' }
+      return { ...state, activeId: action.id, view: 'upload', lastDelete: null }
     case 'questions:set':
       return withSession(state, action.sessionId, (session) =>
         pruneSessionPointers({
@@ -286,24 +294,29 @@ function reducer(state: AppState, action: Action): AppState {
         questions: [...session.questions, action.question],
         activeQuestionId: session.activeQuestionId ?? action.question.id,
       }))
-    case 'question:delete':
-      return withSession(state, action.sessionId, (session) => {
-        const questions = session.questions.filter((q) => !action.ids.includes(q.id))
-        // A block anchored to a deleted question keeps its scope: it moves to the
-        // nearest question above the one that went away.
-        const promptBlocks = session.promptBlocks?.map((block) => {
-          if (!block.afterId || !action.ids.includes(block.afterId)) return block
-          const gone = session.questions.findIndex((q) => q.id === block.afterId)
-          for (let i = gone - 1; i >= 0; i -= 1) {
-            const candidate = session.questions[i]
-            if (candidate && !action.ids.includes(candidate.id)) {
-              return { ...block, afterId: candidate.id }
-            }
-          }
-          return { ...block, afterId: null }
-        })
-        return pruneSessionPointers({ ...session, questions, promptBlocks })
+    case 'question:delete': {
+      let undo: DeleteUndo | null = null
+      const next = withSession(state, action.sessionId, (session) => {
+        const result = removeQuestionsFromSession(session, action.ids)
+        undo = result.undo
+        return result.session
       })
+      return undo ? { ...next, lastDelete: undo } : next
+    }
+    case 'question:undoDelete': {
+      const undo = state.lastDelete
+      if (!undo) return state
+      const session = state.sessions.find((item) => item.id === undo.sessionId)
+      if (!session) return { ...state, lastDelete: null }
+      const restored = restoreDeletedQuestions(session, undo)
+      return {
+        ...state,
+        sessions: state.sessions.map((item) =>
+          item.id === restored.id ? { ...restored, updatedAt: now() } : item,
+        ),
+        lastDelete: null,
+      }
+    }
     case 'question:replace':
       return withSession(state, action.sessionId, (session) => {
         const index = session.questions.findIndex((q) => q.id === action.id)
@@ -328,11 +341,15 @@ function reducer(state: AppState, action: Action): AppState {
         questions.splice(action.to, 0, moved)
         return { ...session, questions }
       })
-    case 'questions:selectAll':
+    case 'questions:selectAll': {
+      const ids = action.ids ? new Set(action.ids) : null
       return withSession(state, action.sessionId, (session) => ({
         ...session,
-        questions: session.questions.map((q) => ({ ...q, selected: action.selected })),
+        questions: session.questions.map((q) =>
+          !ids || ids.has(q.id) ? { ...q, selected: action.selected } : q,
+        ),
       }))
+    }
     case 'questions:setSelected': {
       const ids = new Set(action.ids)
       return withSession(state, action.sessionId, (session) => ({
@@ -377,7 +394,7 @@ export interface AppContextValue {
   queue: Question[]
   activeQuestion: Question | null
   setView: (view: ViewId) => void
-  toast: (kind: Toast['kind'], message: string) => void
+  toast: (kind: Toast['kind'], message: string, action?: Toast['action']) => void
   dismissToast: (id: string) => void
   updateSettings: (patch: Partial<AppSettings>) => void
   newSession: (name?: string) => void
@@ -391,9 +408,12 @@ export interface AppContextValue {
   updateQuestion: (id: string, patch: Partial<Question>) => void
   addQuestion: (text: string, index?: number) => void
   deleteQuestion: (id: string) => void
-  deleteSelected: () => void
+  /** Deletes only the given stable question IDs. */
+  deleteSelected: (ids: string[]) => void
+  /** Restores the questions removed by the last deletion. */
+  undoDelete: () => void
   toggleSelect: (id: string) => void
-  selectAll: (selected: boolean) => void
+  selectAll: (selected: boolean, ids?: string[]) => void
   setSelected: (ids: string[], selected: boolean) => void
   reorderQuestions: (from: number, to: number) => void
   splitQuestion: (id: string, parts: string[]) => void
@@ -453,6 +473,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     parse: null,
     extracting: false,
     extension: { connection: 'checking', chatGptOpen: false, chatGptReady: false },
+    lastDelete: null,
   }))
 
   const mirror = useRef(state)
@@ -466,12 +487,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const toast = useCallback(
-    (kind: Toast['kind'], message: string) => {
+    (kind: Toast['kind'], message: string, action?: Toast['action']) => {
       // A stopped run can report the same failure more than once. Keep one copy
       // so the user is not asked to read the same notice again.
       const last = mirror.current.toasts[mirror.current.toasts.length - 1]
-      if (last && last.kind === kind && last.message === message) return
-      dispatch({ type: 'toast', toast: { id: crypto.randomUUID(), kind, message } })
+      if (last && last.kind === kind && last.message === message && last.action?.id === action?.id) return
+      dispatch({ type: 'toast', toast: { id: crypto.randomUUID(), kind, message, ...(action ? { action } : {}) } })
     },
     [dispatch],
   )
@@ -836,25 +857,40 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const current = currentSession()
       if (!current) return
       const question = current.questions.find((q) => q.id === id)
+      if (!question) return
       dispatch({ type: 'question:delete', sessionId: current.id, ids: [id] })
-      if (question) releaseDeletedTurn(current.id, question)
+      releaseDeletedTurn(current.id, question)
+      toast('success', 'Deleted 1 question.', { id: 'undo-delete', label: 'Undo' })
     },
-    [currentSession, dispatch, releaseDeletedTurn],
+    [currentSession, dispatch, releaseDeletedTurn, toast],
   )
 
-  const deleteSelected = useCallback(() => {
-    const current = currentSession()
-    if (!current) return
-    const ids = current.questions.filter((q) => q.selected).map((q) => q.id)
-    if (!ids.length) {
-      toast('info', 'No questions are selected.')
-      return
-    }
-    const removed = current.questions.filter((q) => ids.includes(q.id))
-    dispatch({ type: 'question:delete', sessionId: current.id, ids })
-    removed.forEach((question) => releaseDeletedTurn(current.id, question))
-    toast('success', `Deleted ${ids.length} questions.`)
-  }, [currentSession, dispatch, releaseDeletedTurn, toast])
+  const deleteSelected = useCallback(
+    (ids: string[]) => {
+      const current = currentSession()
+      if (!current) return
+      const wanted = new Set(ids)
+      const removed = current.questions.filter((q) => wanted.has(q.id))
+      if (!removed.length) {
+        toast('info', 'No questions are selected.')
+        return
+      }
+      const deleteIds = removed.map((q) => q.id)
+      dispatch({ type: 'question:delete', sessionId: current.id, ids: deleteIds })
+      removed.forEach((question) => releaseDeletedTurn(current.id, question))
+      toast(
+        'success',
+        `Deleted ${deleteIds.length} ${deleteIds.length === 1 ? 'question' : 'questions'}.`,
+        { id: 'undo-delete', label: 'Undo' },
+      )
+    },
+    [currentSession, dispatch, releaseDeletedTurn, toast],
+  )
+
+  const undoDelete = useCallback(() => {
+    if (!mirror.current.lastDelete) return
+    dispatch({ type: 'question:undoDelete' })
+  }, [dispatch])
 
   const toggleSelect = useCallback(
     (id: string) => {
@@ -872,10 +908,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   )
 
   const selectAll = useCallback(
-    (selected: boolean) => {
+    (selected: boolean, ids?: string[]) => {
       const sessionId = mirror.current.activeId
       if (!sessionId) return
-      dispatch({ type: 'questions:selectAll', sessionId, selected })
+      dispatch({ type: 'questions:selectAll', sessionId, selected, ids })
     },
     [dispatch],
   )
@@ -2127,6 +2163,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       addQuestion,
       deleteQuestion,
       deleteSelected,
+      undoDelete,
       toggleSelect,
       selectAll,
       setSelected,
@@ -2194,6 +2231,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       addQuestion,
       deleteQuestion,
       deleteSelected,
+      undoDelete,
       toggleSelect,
       selectAll,
       setSelected,

@@ -253,6 +253,8 @@ export interface Toast {
   id: string
   kind: 'success' | 'error' | 'info'
   message: string
+  /** Optional inline action, such as Undo after a delete. */
+  action?: { id: 'undo-delete'; label: string }
 }
 
 export const DEFAULT_INSTRUCTIONS: InstructionConfig = {

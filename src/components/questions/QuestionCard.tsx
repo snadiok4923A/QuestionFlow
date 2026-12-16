@@ -12,7 +12,7 @@ import {
   Wand2,
 } from 'lucide-react'
 import { useApp } from '../../store/AppStore'
-import { Badge, IconButton, StatusBadge, Textarea } from '../ui'
+import { Badge, Button, IconButton, Modal, StatusBadge, Textarea } from '../ui'
 import { cn } from '../../lib/utils'
 import { answerFormatLabel, type Question } from '../../types'
 
@@ -69,6 +69,7 @@ export function QuestionCard({
   const { updateQuestion, deleteQuestion, toggleSelect, setReviewFor } = useApp()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(question.text)
+  const [confirmDelete, setConfirmDelete] = useState(false)
 
   useEffect(() => {
     if (!editing) setDraft(question.text)
@@ -277,7 +278,7 @@ export function QuestionCard({
           )}
           <IconButton
             label="Delete question"
-            onClick={() => deleteQuestion(question.id)}
+            onClick={() => setConfirmDelete(true)}
             className="hover:text-brand-soft"
           >
             <Trash2 className="h-3 w-3" />
@@ -289,6 +290,34 @@ export function QuestionCard({
       {selectMode && (
         <span className="absolute inset-0 z-10 rounded-xl" aria-hidden="true" />
       )}
+
+      <Modal
+        open={confirmDelete}
+        onClose={() => setConfirmDelete(false)}
+        title="Delete 1 question?"
+        description="Only this question is removed. Other questions, groups, prompt blocks and queue progress stay."
+        width="max-w-sm"
+        footer={
+          <>
+            <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => {
+                setConfirmDelete(false)
+                deleteQuestion(question.id)
+              }}
+            >
+              <Trash2 className="h-3 w-3" />
+              Delete 1
+            </Button>
+          </>
+        }
+      >
+        <p className="line-clamp-3 text-[11px] leading-relaxed text-ink-2">{question.text}</p>
+      </Modal>
     </li>
   )
 }

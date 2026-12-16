@@ -523,22 +523,39 @@ export function EmptyState({
 
 /* ------------------------------------------------------------------ Toasts */
 
-export function ToastViewport({ toasts, dismiss }: { toasts: Toast[]; dismiss: (id: string) => void }) {
+export function ToastViewport({
+  toasts,
+  dismiss,
+  onAction,
+}: {
+  toasts: Toast[]
+  dismiss: (id: string) => void
+  onAction?: (action: NonNullable<Toast['action']>) => void
+}) {
   return createPortal(
     <div className="pointer-events-none fixed bottom-24 left-1/2 z-[60] flex w-full max-w-md -translate-x-1/2 flex-col gap-2 px-4">
       {toasts.map((toast) => (
-        <ToastRow key={toast.id} toast={toast} dismiss={dismiss} />
+        <ToastRow key={toast.id} toast={toast} dismiss={dismiss} onAction={onAction} />
       ))}
     </div>,
     document.body,
   )
 }
 
-function ToastRow({ toast, dismiss }: { toast: Toast; dismiss: (id: string) => void }) {
+function ToastRow({
+  toast,
+  dismiss,
+  onAction,
+}: {
+  toast: Toast
+  dismiss: (id: string) => void
+  onAction?: (action: NonNullable<Toast['action']>) => void
+}) {
   useEffect(() => {
-    const timer = setTimeout(() => dismiss(toast.id), toast.kind === 'error' ? 8000 : 4500)
+    const timeout = toast.kind === 'error' ? 8000 : toast.action ? 9000 : 4500
+    const timer = setTimeout(() => dismiss(toast.id), timeout)
     return () => clearTimeout(timer)
-  }, [toast.id, toast.kind, dismiss])
+  }, [toast.id, toast.kind, toast.action, dismiss])
 
   const icon =
     toast.kind === 'success' ? (
@@ -559,6 +576,18 @@ function ToastRow({ toast, dismiss }: { toast: Toast; dismiss: (id: string) => v
     >
       <span className="mt-0.5 flex-none">{icon}</span>
       <p className="min-w-0 flex-1 text-xs leading-relaxed text-ink-2">{toast.message}</p>
+      {toast.action && onAction && (
+        <button
+          type="button"
+          onClick={() => {
+            onAction(toast.action!)
+            dismiss(toast.id)
+          }}
+          className="flex-none cursor-pointer rounded-md border border-brand/40 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand-soft transition-colors hover:bg-brand/20 hover:text-ink"
+        >
+          {toast.action.label}
+        </button>
+      )}
       <IconButton label="Dismiss notification" onClick={() => dismiss(toast.id)} className="-mr-1 -mt-1">
         <X className="w-3 h-3" />
       </IconButton>

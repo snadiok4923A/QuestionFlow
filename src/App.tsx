@@ -14,7 +14,7 @@ import { ExportDialog } from './components/ExportDialog'
 import { ToastViewport } from './components/ui'
 
 export default function App() {
-  const { state, session, dismissToast } = useApp()
+  const { state, session, dismissToast, undoDelete } = useApp()
   const [menuOpen, setMenuOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
 
@@ -71,7 +71,13 @@ export default function App() {
       </div>
 
       <ExportDialog open={exportOpen} onClose={() => setExportOpen(false)} />
-      <ToastViewport toasts={state.toasts} dismiss={dismissToast} />
+      <ToastViewport
+        toasts={state.toasts}
+        dismiss={dismissToast}
+        onAction={(action) => {
+          if (action.id === 'undo-delete') undoDelete()
+        }}
+      />
     </div>
   )
 }

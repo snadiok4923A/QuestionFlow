@@ -48,16 +48,14 @@ import {
 import { orderPromptBlocks } from '../lib/promptBlocks'
 import { formatQuickSelection, parseQuickSelection } from '../lib/quickSelect'
 import { matchesQuery, tokenizeQuery } from '../lib/search'
+import {
+  FILTERS,
+  filterQuestions,
+  selectedInView,
+  visibleIds,
+  type Filter,
+} from '../lib/questionSelection'
 import type { AnswerFormat, PromptBlock, Question, QuestionGroup } from '../types'
-
-type Filter = 'all' | 'selected' | 'review' | 'duplicates' | 'unanswered'
-
-const FILTERS: Array<{ id: Filter; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'selected', label: 'Selected' },
-  { id: 'review', label: 'Review' },
-  { id: 'duplicates', label: 'Duplicates' },
-]
 
 /** The three exclusive interaction modes of this page. */
 type Mode = 'normal' | 'group' | 'prompt'
@@ -184,6 +182,7 @@ export function QuestionsView() {
   const [splitTarget, setSplitTarget] = useState<Question | null>(null)
   const [splitDraft, setSplitDraft] = useState('')
   const [addOpen, setAddOpen] = useState(false)
+  const [deleteIds, setDeleteIds] = useState<string[] | null>(null)
   const [newQuestion, setNewQuestion] = useState('')
   const [previewPage, setPreviewPage] = useState<number | undefined>()
   const [previewOpen, setPreviewOpen] = useState(false)
@@ -205,22 +204,7 @@ export function QuestionsView() {
   const pickedRef = useRef<Set<string>>(new Set())
 
   /* Search never filters the list; it only marks matching questions. */
-  const filtered = useMemo(() => {
-    return questions.filter((question) => {
-      switch (filter) {
-        case 'selected':
-          return question.selected
-        case 'review':
-          return Boolean(question.needsReview)
-        case 'duplicates':
-          return Boolean(question.duplicateOf)
-        case 'unanswered':
-          return !question.answer
-        default:
-          return true
-      }
-    })
-  }, [questions, filter])
+  const filtered = useMemo(() => filterQuestions(questions, filter), [questions, filter])
 
   /** Questions with a Cyan outline, in list order. The results window uses the same set. */
   const searchMatches = useMemo(() => {
@@ -257,6 +241,9 @@ export function QuestionsView() {
 
   const selected = questions.filter((q) => q.selected)
   const selectedIds = selected.map((q) => q.id)
+  const visibleSelected = useMemo(() => selectedInView(questions, filter), [questions, filter])
+  const visibleSelectedIds = visibleSelected.map((q) => q.id)
+  const visibleQuestionIds = useMemo(() => visibleIds(questions, filter), [questions, filter])
   const duplicateCount = questions.filter((q) => q.duplicateOf).length
   const reviewCount = selected.filter((q) => q.needsReview).length
   const allFilteredSelected = filtered.length > 0 && filtered.every((q) => q.selected)
@@ -674,7 +661,8 @@ export function QuestionsView() {
             </span>
           </div>
           <p className="mt-1 text-[11px] text-ink-3">
-            {selected.length} selected · {reviewCount} to review
+            {visibleSelected.length} selected
+            {filter !== 'all' ? ` of ${filtered.length} shown` : ''} · {reviewCount} to review
             {promptBlocks.length > 0 ? ` · ${promptBlocks.length} prompts` : ''}
           </p>
         </div>
@@ -726,9 +714,17 @@ export function QuestionsView() {
                 disabled={mode !== 'normal'}
                 onClick={() => {
                   if (searchIsActive) deactivateSearch()
-                  selectAll(!allFilteredSelected)
+                  selectAll(!allFilteredSelected, visibleQuestionIds)
                 }}
-                title={allFilteredSelected ? 'Clear the selection' : 'Select all questions'}
+                title={
+                  allFilteredSelected
+                    ? filter === 'all'
+                      ? 'Deselect all questions'
+                      : 'Deselect all questions in this filter'
+                    : filter === 'all'
+                      ? 'Select all questions'
+                      : 'Select all questions in this filter'
+                }
               />
               <ToolButton
                 icon={<Layers className="h-3.5 w-3.5" />}
@@ -811,12 +807,16 @@ export function QuestionsView() {
                 icon={<Trash2 className="h-3.5 w-3.5" />}
                 label="Delete"
                 danger
-                disabled={mode !== 'normal' || !selected.length}
+                disabled={mode !== 'normal' || !visibleSelected.length}
                 onClick={() => {
                   if (searchIsActive) deactivateSearch()
-                  deleteSelected()
+                  setDeleteIds(visibleSelectedIds)
                 }}
-                title={`Delete ${selected.length} selected questions`}
+                title={
+                  filter === 'all'
+                    ? `Delete ${visibleSelected.length} selected ${visibleSelected.length === 1 ? 'question' : 'questions'}`
+                    : `Delete ${visibleSelected.length} selected ${visibleSelected.length === 1 ? 'question' : 'questions'} in this filter`
+                }
               />
             </div>
 
@@ -1256,6 +1256,44 @@ export function QuestionsView() {
             ))}
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={deleteIds !== null}
+        onClose={() => setDeleteIds(null)}
+        title={`Delete ${deleteIds?.length ?? 0} ${deleteIds?.length === 1 ? 'question' : 'questions'}?`}
+        description={
+          filter === 'all'
+            ? 'Only the selected questions are removed. Other questions, groups, prompt blocks and queue progress stay. You can undo this.'
+            : `Only selected questions in this filtered view are removed. ${questions.length - (deleteIds?.length ?? 0)} hidden or unselected questions stay. You can undo this.`
+        }
+        width="max-w-sm"
+        footer={
+          <>
+            <Button size="sm" variant="ghost" onClick={() => setDeleteIds(null)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => {
+                if (!deleteIds) return
+                deleteSelected(deleteIds)
+                setDeleteIds(null)
+              }}
+            >
+              <Trash2 className="h-3 w-3" />
+              Delete {deleteIds?.length ?? 0}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[11px] leading-relaxed text-ink-2">
+          You are about to remove{' '}
+          <span className="font-semibold text-ink">{deleteIds?.length ?? 0}</span>{' '}
+          {deleteIds?.length === 1 ? 'question' : 'questions'}
+          {filter !== 'all' ? ` from the ${FILTERS.find((item) => item.id === filter)?.label ?? filter} filter` : ''}.
+        </p>
       </Modal>
 
       <Modal
