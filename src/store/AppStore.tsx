@@ -46,8 +46,13 @@ import {
   openNewChat,
   releaseAutomaticTurn,
   onExtensionLost,
+  readTurnAnswer,
+  fetchNotesStatus,
+  ensureChapterNote,
+  deliverChapterEntry,
   type ExtensionInfo,
 } from '../lib/extension/bridge'
+import { buildChapterDeliveryPayload, buildEnsureChapterPayload } from '../lib/notes/chapterNotes'
 
 interface ParseState {
   busy: boolean
@@ -59,10 +64,10 @@ interface ParseState {
 function automaticErrorText(raw: string): string {
   const text = raw || 'no confirmation from the extension'
   if (/Extension context invalidated|extension-reloaded|completion-unconfirmed-check-chat|extension-unavailable/i.test(text)) {
-    return 'the extension connection was lost. Reload the extension and this page, then check ChatGPT.'
+    return 'the StudyFlow connection was lost. Reload StudyFlow in the browser and reload this page, then check ChatGPT.'
   }
   if (/unknown-action/i.test(text)) {
-    return 'the loaded extension is out of date. Reload the unpacked extension folder, then reload this page.'
+    return 'the loaded StudyFlow extension is out of date. Download the latest StudyFlow.zip, replace the files in your StudyFlow folder, reload the extension, then reload this page.'
   }
   if (/composer-has-user-draft/i.test(text)) {
     return 'ChatGPT has your own draft in the message box. QuestionFlow did not overwrite it. Clear or send that draft in ChatGPT, then start again.'
@@ -105,6 +110,9 @@ function automaticErrorText(raw: string): string {
   }
   if (/completion-stalled|completion-timeout|completion-not-confirmed|generation-start-not-confirmed/.test(text)) {
     return 'the answer did not reach a verifiable finished state, so the queue stopped. Check ChatGPT, then choose Answered, Skip or Retry for the question.'
+  }
+  if (/notes-save-failed/i.test(text)) {
+    return 'the answer is in ChatGPT, but the ThoughtFlow chapter note was not saved. Open ThoughtFlow with a board, check that Save answers to ThoughtFlow is on, then choose Retry or Answered.'
   }
   return text
 }
@@ -1272,7 +1280,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!mirror.current.extension || mirror.current.extension.connection === 'missing') {
       toast(
         'error',
-        'The QuestionFlow extension is not installed. Load the extension folder, then reload this page.',
+        'The StudyFlow extension is not installed. Download StudyFlow.zip from this page, load the StudyFlow folder once, then reload this page.',
       )
       return
     }
@@ -1368,8 +1376,58 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return null
   }, [dispatch, toast])
 
+  /**
+   * Saves one completed automatic answer into the ThoughtFlow chapter note.
+   * Called only when the user enabled "Save answers to ThoughtFlow". The note
+   * is created once per chapter and every later answer is appended inside it.
+   */
+  const saveAnswerToThoughtFlow = useCallback(async (args: {
+    sessionId: string
+    questionId: string
+    runId: string
+    token: string
+    tabId?: number
+  }): Promise<{ ok: boolean; reason?: string }> => {
+    const current = mirror.current.sessions.find((s) => s.id === args.sessionId)
+    const question = current?.questions.find((q) => q.id === args.questionId)
+    if (!current || !question) return { ok: false, reason: 'question-no-longer-open' }
+    const notes = await fetchNotesStatus()
+    if (!notes.ok) {
+      return {
+        ok: false,
+        reason: notes.error === 'no-thoughtflow-tab'
+          ? 'ThoughtFlow tab is not open'
+          : 'StudyFlow note bridge is not ready',
+      }
+    }
+    const answer = await readTurnAnswer({
+      runId: args.runId, token: args.token, sessionId: args.sessionId, questionId: args.questionId,
+      ...(typeof args.tabId === 'number' ? { tabId: args.tabId } : {}),
+    })
+    if (!answer.ok || typeof answer.text !== 'string' || !answer.text.trim()) {
+      return { ok: false, reason: answer.error || 'answer-not-available' }
+    }
+    // Keep the answer in QuestionFlow as well.
+    dispatch({ type: 'question:patch', sessionId: args.sessionId, id: args.questionId, patch: { answer: answer.text } })
+    const latest = mirror.current.sessions.find((s) => s.id === args.sessionId)
+    const latestQuestion = latest?.questions.find((q) => q.id === args.questionId)
+    if (!latest || !latestQuestion) return { ok: false, reason: 'question-no-longer-open' }
+    // Each chapter gets exactly one note; an existing note is left in place.
+    const ensured = await ensureChapterNote(buildEnsureChapterPayload(latest, latestQuestion))
+    if (!ensured.ok) return { ok: false, reason: ensured.reason || ensured.error || 'chapter-note-failed' }
+    const delivered = await deliverChapterEntry(buildChapterDeliveryPayload({
+      session: latest,
+      question: latestQuestion,
+      answerText: answer.text,
+      ...(answer.html ? { answerHtml: answer.html } : {}),
+      mode: 'auto',
+    }))
+    if (!delivered.ok) return { ok: false, reason: delivered.reason || delivered.error || 'note-append-failed' }
+    return { ok: true }
+  }, [dispatch])
+
   // One explicit Auto Start approves the selected prompts as they exist now.
-  // No reply text is fetched: only the extension's turn status is used.
+  // Reply text is read only when the StudyFlow notes option is ON.
   const startAutoQueue = useCallback(() => {
     const current = currentSession()
     if (!current) return
@@ -1385,7 +1443,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const selected = selectedQuestions(current.questions).filter(q => !['completed','skipped'].includes(q.status))
     if (!selected.length) { toast('info','No pending questions.'); return }
     if (mirror.current.extension.connection !== 'connected') {
-      toast('error','Reload the updated QuestionFlow extension and website first.')
+      // Probe once more before giving up: the page may have opened before the
+      // extension bridge finished loading. No prompt is sent without a click.
+      void fetchExtensionStatus().then((info) => {
+        dispatch({ type: 'extension', info })
+        toast(
+          info.connection === 'connected' ? 'success' : 'error',
+          info.connection === 'connected'
+            ? 'StudyFlow connected. Press Auto Start again to start the queue.'
+            : 'StudyFlow is not connected yet. Load StudyFlow in the browser, reload this page, then press Auto Start again.',
+        )
+      })
       return
     }
     const run = {sessionId:current.id,paused:false,stopped:false}
@@ -1545,6 +1613,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }
           }
           if (result.state !== 'completed') throw new Error(result.error || 'Answer did not complete.')
+          if (mirror.current.settings.notesToThoughtFlow) {
+            const saved = await saveAnswerToThoughtFlow({
+              sessionId: run.sessionId, questionId: item.id, runId, token, tabId,
+            })
+            if (!saved.ok) {
+              dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,
+                patch:{status:'paused',error:`Answer is ready in ChatGPT, but the ThoughtFlow chapter note was not saved (${saved.reason || 'unavailable'}). Check that ThoughtFlow is open, then choose Retry or Answered.`}})
+              marked = true
+              throw new Error('notes-save-failed: ' + (saved.reason || 'unavailable'))
+            }
+            console.info('[QF] queue: chapter note saved for question', item.id)
+          }
           console.info('[QF] queue: answer completed, advancing', item.id)
           dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,
             patch:{status:'completed',answeredAt:now(),error:undefined,auto:undefined}})
@@ -1596,7 +1676,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         await saveSessions(mirror.current.sessions).catch(() => undefined)
       }
     })()
-  }, [currentSession, dispatch, patchSession, toast])
+  }, [currentSession, dispatch, patchSession, saveAnswerToThoughtFlow, toast])
 
   const pauseQueue = useCallback(() => {
     const current = currentSession()
@@ -2097,13 +2177,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const timer = window.setInterval(check, 5000)
     const onMessage = (event: MessageEvent) => {
       if (event.source !== window) return
-      if (event.data?.source === 'questionflow:ready') void check()
+      if (event.data?.source === 'questionflow:ready' || event.data?.source === 'companion-status') void check()
     }
     window.addEventListener('message', onMessage)
+    window.addEventListener('focus', check)
     return () => {
       alive = false
       window.clearInterval(timer)
       window.removeEventListener('message', onMessage)
+      window.removeEventListener('focus', check)
     }
   }, [state.ready, dispatch])
 

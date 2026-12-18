@@ -169,6 +169,8 @@ export interface Question {
   id: string
   text: string
   number?: string
+  /** Optional chapter name. Empty means the session document or group is the chapter. */
+  chapter?: string
   page?: number
   marks?: number
   status: QuestionStatus
@@ -247,6 +249,12 @@ export interface AppSettings {
    * run continue in a new conversation. Usage and rate limits always pause.
    */
   autoRollover: boolean
+  /**
+   * When on, each completed automatic answer is also saved into one
+   * ThoughtFlow chapter note through the StudyFlow extension. Off by default:
+   * no reply text is read while this is off.
+   */
+  notesToThoughtFlow: boolean
 }
 
 export interface Toast {
@@ -274,6 +282,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   fontScale: 100,
   autoRollover: false,
+  notesToThoughtFlow: false,
 }
 
 export function emptyQuestion(text: string, partial: Partial<Question> = {}): Question {

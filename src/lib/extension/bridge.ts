@@ -1,7 +1,7 @@
 /**
  * QuestionFlow website ↔ browser extension bridge.
  *
- * `extension/content/site-bridge.js` runs as a content script on this origin.
+ * The shared StudyFlow extension runs `content/site-bridge.js` on this origin.
  * Communication is plain `window.postMessage` in both directions:
  *
  *   page → extension   { source: 'questionflow:v2:request', id, action, payload }
@@ -71,7 +71,7 @@ function bindListener() {
     if (!data || typeof data.source !== 'string' || data.protocol !== 2) return
     if (!data.bridgeId || data.bridgeId !== document.documentElement.dataset.questionflowBridgeId) return
 
-    if (data.source === READY) {
+    if (data.source === READY || data.source === 'companion-status') {
       installed = true
       return
     }
@@ -81,7 +81,9 @@ function bindListener() {
     pending.delete(data.id)
     settle(data.data ?? null)
   })
-  if ((document.documentElement.dataset.questionflowExtension === 'ready' && document.documentElement.dataset.questionflowProtocol === '2')) installed = true
+  if (document.documentElement.dataset.questionflowExtension === 'ready' && document.documentElement.dataset.questionflowProtocol === '2') installed = true
+  // Unified StudyFlow extension markers (shared by both websites).
+  if (document.documentElement.dataset.companionExtension === 'ready' && document.documentElement.dataset.companionProtocol === '1') installed = true
 }
 
 /**
@@ -130,7 +132,10 @@ function request<T>(action: string, payload?: unknown, timeoutMs = STATUS_TIMEOU
 /** True when the content script has announced itself on this page. */
 export function extensionInstalled(): boolean {
   if (typeof document === 'undefined') return false
-  return installed && document.documentElement.dataset.questionflowProtocol === '2' || (document.documentElement.dataset.questionflowExtension === 'ready' && document.documentElement.dataset.questionflowProtocol === '2')
+  const root = document.documentElement
+  if (root.dataset.questionflowExtension === 'ready' && root.dataset.questionflowProtocol === '2') return true
+  if (root.dataset.companionExtension === 'ready' && root.dataset.companionProtocol === '1') return true
+  return installed && root.dataset.questionflowProtocol === '2'
 }
 
 export async function fetchExtensionStatus(): Promise<ExtensionInfo> {
@@ -258,4 +263,53 @@ export async function releaseAutomaticTurn(payload: {
 }): Promise<AutoTurnResult> {
   return await request<AutoTurnResult>('auto-release', payload, 5000) ??
     {ok: false, error: 'release-unconfirmed-check-chat'}
+}
+
+/** Answer text of a finished turn. Read only for the StudyFlow notes workflow. */
+export interface TurnAnswerResult {
+  ok: boolean
+  text?: string
+  html?: string
+  error?: string
+}
+export async function readTurnAnswer(payload: {
+  runId: string
+  token: string
+  sessionId: string
+  questionId: string
+  tabId?: number
+}): Promise<TurnAnswerResult> {
+  return await request<TurnAnswerResult>('auto-answer', payload, 8000) ??
+    { ok: false, error: 'answer-unavailable' }
+}
+
+/** StudyFlow chapter-note bridge (QuestionFlow -> extension -> ThoughtFlow). */
+export interface NotesStatus {
+  ok: boolean
+  ready?: boolean
+  hasBoard?: boolean
+  boardTitle?: string
+  version?: string
+  error?: string
+}
+export interface NoteAck {
+  ok: boolean
+  action?: string
+  chapterKey?: string
+  nodeId?: string | number
+  entryCount?: number
+  reason?: string
+  error?: string
+}
+export async function fetchNotesStatus(): Promise<NotesStatus> {
+  return await request<NotesStatus>('notes-status', undefined, 4000) ??
+    { ok: false, ready: false, error: 'notes-unreachable' }
+}
+export async function ensureChapterNote(payload: unknown): Promise<NoteAck> {
+  return await request<NoteAck>('notes-ensure-chapter', payload, 16000) ??
+    { ok: false, error: 'notes-unreachable' }
+}
+export async function deliverChapterEntry(payload: unknown): Promise<NoteAck> {
+  return await request<NoteAck>('notes-deliver', payload, 16000) ??
+    { ok: false, error: 'notes-unreachable' }
 }

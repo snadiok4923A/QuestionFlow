@@ -1,4 +1,5 @@
 import {
+  Download,
   Globe,
   PlugZap,
   RefreshCw,
@@ -198,17 +199,21 @@ export function SettingsView() {
       </Card>
 
       <Card
-        title="ChatGPT companion extension"
-        subtitle="Inserts each question into your open ChatGPT tab — nothing else is read or sent."
+        title="StudyFlow extension"
+        subtitle="One extension for ThoughtFlow and QuestionFlow. It inserts each question into your open ChatGPT tab."
         action={<ExtensionBadge />}
       >
         <div className="space-y-3 p-4">
           <div className="flex items-start gap-2.5">
-            <PlugZap className="mt-0.5 h-4 w-4 flex-none text-brand-soft" />
+            <img
+              src={`${import.meta.env.BASE_URL}studyflow-logo.svg`}
+              alt=""
+              className="mt-0.5 h-4 w-4 flex-none rounded"
+            />
             <div className="text-[11px] leading-relaxed text-ink-2">
               {extension.connection === 'connected' ? (
                 <>
-                  <p className="font-medium text-ink">Extension connected</p>
+                  <p className="font-medium text-ink">StudyFlow connected</p>
                   <p className="mt-0.5 text-ink-3">
                     {extension.chatGptOpen
                       ? `ChatGPT tab detected${extension.chatGptTitle ? ` — ${extension.chatGptTitle}` : ''}.`
@@ -218,10 +223,10 @@ export function SettingsView() {
                 </>
               ) : extension.connection === 'missing' ? (
                 <>
-                  <p className="font-medium text-ink">Extension not installed</p>
+                  <p className="font-medium text-ink">StudyFlow extension not installed</p>
                   <p className="mt-0.5 text-ink-3">
-                    Load the <code className="font-mono">extension/</code> folder once, then reload this
-                    page. The queue needs it to reach ChatGPT.
+                    Download StudyFlow.zip, extract it, and load the <code className="font-mono">StudyFlow</code> folder
+                    once. Then reload this page. The queue needs it to reach ChatGPT.
                   </p>
                 </>
               ) : (
@@ -245,20 +250,52 @@ export function SettingsView() {
           </div>
 
           <div className="rounded-xl border border-line bg-app/40 px-3 py-2.5">
-            <p className="flex items-center gap-1.5 text-[11px] font-medium text-ink-2">
-              <Globe className="h-3.5 w-3.5 text-brand-soft" />
-              Install for development
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="flex items-center gap-1.5 text-[11px] font-medium text-ink-2">
+                <Globe className="h-3.5 w-3.5 text-brand-soft" />
+                Install StudyFlow once
+              </p>
+              <a
+                href={`${import.meta.env.BASE_URL}StudyFlow.zip`}
+                download="StudyFlow.zip"
+                className="inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand/15 px-2 py-1 text-[10px] font-medium text-brand-soft hover:bg-brand/25"
+              >
+                <Download className="h-3 w-3" />
+                StudyFlow.zip
+              </a>
+            </div>
             <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-[10px] leading-relaxed text-ink-3">
-              <li>Chrome: open <code className="font-mono">chrome://extensions</code>, enable Developer mode, choose Load unpacked and select the <code className="font-mono">extension</code> folder.</li>
-              <li>Firefox: open <code className="font-mono">about:debugging</code> → This Firefox → Load Temporary Add-on, then select <code className="font-mono">extension/manifest.firefox.json</code>.</li>
+              <li>Download StudyFlow.zip and extract it. The same ZIP is also on the ThoughtFlow website.</li>
+              <li>Chrome: open <code className="font-mono">chrome://extensions</code>, enable Developer mode, choose Load unpacked and select the extracted <code className="font-mono">StudyFlow</code> folder.</li>
+              <li>Firefox: open <code className="font-mono">about:debugging</code> → This Firefox → Load Temporary Add-on, then select <code className="font-mono">StudyFlow/manifest.firefox.json</code>.</li>
               <li>Reload this page and keep a chatgpt.com tab open.</li>
             </ol>
           </div>
 
           <p className="text-[10px] leading-relaxed text-ink-3">
-            The extension only writes the current question into the ChatGPT composer. It never reads
-            replies, never sends messages for you, and never touches your account or tokens.
+            The extension only writes the current question into the ChatGPT composer. It reads the reply
+            only when “Save answers to ThoughtFlow” is on. It never sends messages for you and never
+            touches your account or tokens.
+          </p>
+        </div>
+      </Card>
+
+      <Card
+        title="Save answers to ThoughtFlow"
+        subtitle="Automatic chapter-wise notes through the StudyFlow extension."
+      >
+        <div className="space-y-3 p-4">
+          <Toggle
+            id="notes-thoughtflow"
+            checked={settings.notesToThoughtFlow}
+            onChange={(value) => updateSettings({ notesToThoughtFlow: value })}
+            label="Save each completed answer in a ThoughtFlow chapter note"
+            description="When off, QuestionFlow never reads reply text. When on, keep ThoughtFlow open with a board: each chapter gets one note, and every answer of that chapter is appended inside it in question order."
+          />
+          <p className="text-[10px] leading-relaxed text-ink-3">
+            The next question is sent only after the answer is saved in its chapter note. If the note
+            cannot be saved, the queue pauses so you can check ThoughtFlow and retry. A note you edit by
+            hand is never rebuilt; new answers are appended at the end.
           </p>
         </div>
       </Card>

@@ -8,7 +8,7 @@ ChatGPT companion:
 1. Upload a PDF, DOCX or TXT (or paste text) and QuestionFlow extracts only the
    questions, dropping answers, marking schemes and page furniture.
 2. Review, edit, split, merge, reorder and de-duplicate the extracted questions.
-3. Press **Start** and a small browser extension inserts the current question plus
+3. Press **Start** and the StudyFlow browser extension inserts the current question plus
    your instructions into the ChatGPT tab you already have open.
 4. You read the answer in ChatGPT, press **Next**, and the next question is inserted.
 
@@ -33,7 +33,7 @@ provider by the website, and generated answers stay in your ChatGPT conversation
 | PDF OCR | `tesseract.js` | Real OCR for scanned pages |
 | DOCX | `mammoth` | Real `.docx` text extraction |
 | Persistence | IndexedDB + `localStorage` | Sessions, questions and notes stay on device |
-| ChatGPT link | Browser extension (`extension/`) | Messaging only — no scraping, no private APIs |
+| ChatGPT link | Shared StudyFlow browser extension | Messaging only — no scraping, no private APIs |
 | Export | `jspdf` + `docx` + plain builders | PDF, DOCX, Markdown, TXT, JSON |
 | Tests | Vitest | Extraction, prompt builder and queue logic |
 
@@ -71,24 +71,27 @@ npm test           # Vitest: extraction, document model, prompt and queue suites
 npm run preview    # serve the production build on :4173
 ```
 
-### Install the companion extension
+### Install the StudyFlow extension
 
-The extension lives in [`extension/`](extension/) and has its own
-[installation guide](extension/README.md).
+One shared extension, **StudyFlow**, works on both QuestionFlow and ThoughtFlow.
+Download `StudyFlow.zip` (from this website or from ThoughtFlow; both files are
+identical) and extract it. The canonical source lives in
+`Thought_Flow2/chrome-extension/`.
 
 Chrome/Edge/Brave:
 
 1. `chrome://extensions` → enable **Developer mode** → **Load unpacked**.
-2. Select the `extension` folder (the one with `manifest.json`).
+2. Select the extracted `StudyFlow` folder (the one with `manifest.json`).
 3. Reload QuestionFlow and keep a `https://chatgpt.com` tab open.
 
 Firefox:
 
 1. `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…**.
-2. Select `extension/manifest.firefox.json`.
+2. Select `StudyFlow/manifest.firefox.json`.
 
-Both browsers share the same background, content scripts and popup. The manifest is
-the only browser-specific file (`service_worker` vs `background.scripts`).
+The extension detects QuestionFlow and ThoughtFlow automatically from the URL. No
+mode selection is needed. Both browsers share the same background, content scripts
+and popup; the manifest is the only browser-specific file.
 
 ---
 
@@ -126,7 +129,7 @@ the only browser-specific file (`service_worker` vs `background.scripts`).
 
 ```
 page → window.postMessage → content/site-bridge.js → chrome.runtime.sendMessage
-     → background.js → tabs.sendMessage → content/chatgpt.js → composer
+     → qf-background.js → tabs.sendMessage → content/qf-chatgpt.js → composer
 ```
 
 | Message | Direction | Meaning |
@@ -155,14 +158,9 @@ src/
   lib/prompt.ts      Instructions → ChatGPT prompt (+ test)
   lib/export/        PDF, DOCX, MD, TXT, JSON writers
   store/AppStore.tsx Reducer, IndexedDB autosave, queue driving
-extension/
-  manifest.json          Chrome MV3
-  manifest.firefox.json  Firefox MV3
-  background.js          Tab discovery, routing, badge, popup state
-  content/               Site bridge + ChatGPT composer writer
-  popup/                 Status and queue controls
-  icons/                 Generated PNG icons
-  README.md              Load-unpacked guide
+public/
+  StudyFlow.zip          Unified extension package, identical to ThoughtFlow's copy
+  studyflow-logo.svg     Shared StudyFlow logo
 ```
 
 ---
@@ -187,7 +185,7 @@ extension/
 - The extension writes into the composer only. It cannot confirm what ChatGPT replied,
   by design — you confirm completion.
 - ChatGPT composer markup changes occasionally; selectors are isolated in
-  `extension/content/chatgpt.js` for a one-file fix.
+  `Thought_Flow2/chrome-extension/content/qf-chatgpt.js` for a one-file fix.
 - Hindi OCR (`hin`), Bengali OCR (`ben`) and scanned-page OCR download language data
   the first time; the first scanned upload therefore needs a network connection.
 - Deployed copies of the website need their origin added to the extension manifests

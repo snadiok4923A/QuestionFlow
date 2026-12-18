@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import assert from 'node:assert/strict'
 
-const source = readFileSync(new URL('../extension/content/chatgpt.js',import.meta.url),'utf8')
+const source = readFileSync(new URL('../../Thought_Flow2/chrome-extension/content/qf-chatgpt.js',import.meta.url),'utf8')
 const ctx = vm.createContext({chrome:{runtime:{onMessage:{addListener(){}}}}})
 vm.runInContext(source,ctx)
 const gate = ctx.createCompletionGate

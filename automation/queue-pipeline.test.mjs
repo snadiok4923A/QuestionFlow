@@ -8,7 +8,7 @@ import vm from 'node:vm'
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 
-const source = readFileSync(new URL('../extension/content/chatgpt.js', import.meta.url), 'utf8')
+const source = readFileSync(new URL('../../Thought_Flow2/chrome-extension/content/qf-chatgpt.js', import.meta.url), 'utf8')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function makeWorld(url, storage = {}) {

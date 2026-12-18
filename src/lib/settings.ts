@@ -15,6 +15,8 @@ export function loadSettings(): AppSettings {
       ...DEFAULT_SETTINGS,
       ...parsed,
       fontScale: normalizeFontScale(parsed.fontScale),
+      autoRollover: Boolean(parsed.autoRollover),
+      notesToThoughtFlow: Boolean(parsed.notesToThoughtFlow),
     }
   } catch {
     return { ...DEFAULT_SETTINGS }

@@ -5,7 +5,7 @@ import vm from 'node:vm'
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 
-const source = readFileSync(new URL('../extension/content/site-bridge.js', import.meta.url), 'utf8')
+const source = readFileSync(new URL('../../Thought_Flow2/chrome-extension/content/site-bridge.js', import.meta.url), 'utf8')
 
 function makeWorld() {
   const dom = new JSDOM(
