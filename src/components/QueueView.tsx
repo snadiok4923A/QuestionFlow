@@ -14,6 +14,7 @@ import {
 import { useApp } from '../store/AppStore'
 import { Badge, Button, Card, EmptyState, ProgressBar, StatusBadge } from './ui'
 import { cn } from '../lib/utils'
+import { chapterGroups, chapterTitleFor } from '../lib/chapters'
 import type { Question } from '../types'
 
 export function QueueView() {
@@ -25,6 +26,9 @@ export function QueueView() {
     setView,
     startQueue,
     startAutoQueue,
+    startAllChapters,
+    startChapterAutomation,
+    retryChapter,
     pauseQueue,
     stopQueue,
     retryQuestion,
@@ -42,6 +46,32 @@ export function QueueView() {
   const reviewCount = queue.filter((q) => q.needsReview).length
   const left = progress.total - progress.done
   const automatic = Boolean(session?.autoMode)
+  const assignedChapters = useMemo(() => (session ? chapterGroups(session) : []), [session])
+  const chapterRun = session?.chapterRun
+  const chapterRows = useMemo(() => {
+    if (!session) return []
+    if (chapterRun) {
+      return chapterRun.chapters.map((chapter) => ({
+        groupId: chapter.groupId,
+        title: chapter.title,
+        status: chapter.status,
+        saved: chapter.saved,
+        total: chapter.questionIds.length,
+        error: chapter.error,
+      }))
+    }
+    return assignedChapters.map((group) => {
+      const members = session.questions.filter((q) => q.groupId === group.id && q.status !== 'skipped')
+      return {
+        groupId: group.id,
+        title: chapterTitleFor(group),
+        status: 'pending' as const,
+        saved: members.filter((q) => q.status === 'completed').length,
+        total: members.length,
+        error: undefined as string | undefined,
+      }
+    })
+  }, [session, chapterRun, assignedChapters])
 
   if (!session) return null
 
@@ -106,12 +136,24 @@ export function QueueView() {
           variant="soft"
           data-qf-auto-start="true"
           disabled={!session.questions.length || session.running}
-          onClick={startAutoQueue}
+          onClick={() => startAutoQueue()}
           title="Send the reviewed questions in order and wait for each answer"
         >
           <Play className="h-3.5 w-3.5" />
           {automatic ? 'Auto Resume' : 'Auto Start'}
         </Button>
+        {assignedChapters.length > 0 && (
+          <Button
+            size="sm"
+            variant="soft"
+            disabled={session.running}
+            onClick={() => startAllChapters()}
+            title="Process every assigned chapter in chapter order"
+          >
+            <Play className="h-3.5 w-3.5" />
+            {chapterRun && chapterRun.status !== 'completed' ? 'Resume All Chapters' : 'Start All Chapters'}
+          </Button>
+        )}
         <Button
           size="sm"
           variant="ghost"
@@ -129,6 +171,104 @@ export function QueueView() {
         )}
         <span className="ml-auto text-[10px] text-ink-3">One question at a time</span>
       </div>
+
+      {chapterRows.length > 0 && (
+        <section className="space-y-2 rounded-2xl border border-line bg-surface p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[10px] uppercase tracking-wider text-ink-3">Chapters</p>
+              <p className="mt-0.5 text-[11px] text-ink-2">
+                {chapterRows.filter((row) => row.status === 'completed').length}/{chapterRows.length} completed
+                {chapterRun && chapterRun.status !== 'running' && chapterRun.status !== 'completed'
+                  ? ` · ${chapterRun.status}`
+                  : ''}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {chapterRun && chapterRun.status !== 'completed' && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => (session.running ? pauseQueue() : startAllChapters())}
+                  title={session.running ? 'Pause before the next chapter send' : 'Resume the chapter run'}
+                >
+                  {session.running ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                  {session.running ? 'Pause' : 'Resume'}
+                </Button>
+              )}
+              {chapterRun && chapterRun.status !== 'completed' && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!session.running && !automatic}
+                  onClick={() => stopQueue()}
+                >
+                  <Square className="h-3 w-3" />
+                  Stop
+                </Button>
+              )}
+            </div>
+          </div>
+          <ol className="space-y-1.5">
+            {chapterRows.map((row, index) => {
+              const statusTone =
+                row.status === 'completed'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : row.status === 'running'
+                    ? 'border-brand/40 bg-brand/10 text-brand-soft'
+                    : row.status === 'failed'
+                      ? 'border-red-500/30 bg-red-500/10 text-red-300'
+                      : row.status === 'paused' || row.status === 'stopped'
+                        ? 'border-amber-500/25 bg-amber-500/10 text-amber-200'
+                        : 'border-line bg-elevated text-ink-3'
+              return (
+                <li
+                  key={row.groupId}
+                  className="flex flex-wrap items-center gap-2 rounded-xl border border-line-soft bg-app/40 px-2.5 py-2"
+                >
+                  <span className="font-mono text-[10px] text-ink-3">
+                    {row.status === 'completed' ? <Check className="h-3 w-3 text-emerald-300" /> : index + 1}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-ink" title={row.title}>
+                    {row.title}
+                  </span>
+                  <span className="font-mono text-[10px] text-ink-3">
+                    {row.saved}/{row.total} saved
+                  </span>
+                  <span className={cn('rounded-full border px-1.5 py-0.5 text-[9px] uppercase tracking-wider', statusTone)}>
+                    {row.status}
+                  </span>
+                  {!session.running && ['failed', 'paused', 'stopped'].includes(row.status) && (
+                    <button
+                      type="button"
+                      onClick={() => void retryChapter(row.groupId)}
+                      className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-2 hover:border-brand/40 hover:text-brand-soft"
+                      title="Reset failed or interrupted rows in this chapter and retry it"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Retry
+                    </button>
+                  )}
+                  {!session.running && row.status === 'pending' && (
+                    <button
+                      type="button"
+                      onClick={() => startChapterAutomation(row.groupId)}
+                      className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-2 hover:border-brand/40 hover:text-brand-soft"
+                      title="Start automation for this chapter only"
+                    >
+                      <Play className="h-3 w-3" />
+                      Start
+                    </button>
+                  )}
+                  {row.error && (
+                    <p className="w-full text-[10px] leading-relaxed text-brand-soft/90">{row.error}</p>
+                  )}
+                </li>
+              )
+            })}
+          </ol>
+        </section>
+      )}
 
       {reviewCount > 0 && (
         <div className="flex items-center gap-2 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2">

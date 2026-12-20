@@ -1,12 +1,14 @@
 /**
  * QuestionFlow -> ThoughtFlow chapter-note payload builder.
  *
- * One chapter group is one ThoughtFlow note. Every question-answer pair in the
- * chapter is appended inside that note in the original question order. A group
- * from QuestionFlow is used as a chapter; otherwise the session document name
- * is the chapter title. A question can also carry an explicit `chapter` name.
+ * A chapter group is either:
+ *  - single: one ThoughtFlow note with every question-answer pair appended in order;
+ *  - linked: one parent chapter node with one connected child note per question.
+ * A group without chapter metadata keeps the earlier behaviour: group name is
+ * the chapter title. A question can also carry an explicit legacy `chapter` name.
  */
 import type { Question, Session } from '../../types'
+import { chapterKeyFor, chapterTitleFor } from '../chapters'
 
 export const NOTES_PROTOCOL = 1
 
@@ -14,6 +16,8 @@ export interface ChapterIdentity {
   chapterKey: string
   chapterTitle: string
   chapterOrder: number
+  structure: 'single' | 'linked'
+  nodeId?: string | number
 }
 
 export interface ChapterDeliveryPayload {
@@ -31,6 +35,8 @@ export interface ChapterDeliveryPayload {
   answer: string
   answerHtml?: string
   mode: 'auto' | 'manual'
+  structure?: 'single' | 'linked'
+  existingNodeId?: string | number
 }
 
 export interface ChapterEnsurePayload {
@@ -40,6 +46,8 @@ export interface ChapterEnsurePayload {
   chapterKey: string
   chapterTitle: string
   chapterOrder: number
+  structure?: 'single' | 'linked'
+  existingNodeId?: string | number
 }
 
 function clean(value: unknown, max: number): string {
@@ -58,16 +66,28 @@ export function chapterFor(session: Session, question: Question): ChapterIdentit
       chapterKey: `${session.id}:chapter:${explicit.toLowerCase()}`,
       chapterTitle: explicit,
       chapterOrder: 0,
+      structure: 'single',
     }
   }
   if (question.groupId) {
     const group = session.groups?.find((g) => g.id === question.groupId)
     const anchor = session.questions.find((q) => q.groupId === question.groupId) ?? question
+    if (group?.chapter?.enabled) {
+      const nodeId = group.chapter.nodeId
+      return {
+        chapterKey: chapterKeyFor(session.id, group),
+        chapterTitle: chapterTitleFor(group),
+        chapterOrder: group.chapter.number ?? orderOf(anchor),
+        structure: group.chapter.mode === 'linked' ? 'linked' : 'single',
+        ...(nodeId !== undefined && nodeId !== null ? { nodeId } : {}),
+      }
+    }
     const title = clean(group?.name, 200) || 'Chapter'
     return {
       chapterKey: `${session.id}:group:${question.groupId}`,
       chapterTitle: title,
       chapterOrder: orderOf(anchor),
+      structure: 'single',
     }
   }
   const fallback = clean(session.doc?.name, 200) || clean(session.name, 200) || 'Chapter'
@@ -75,6 +95,7 @@ export function chapterFor(session: Session, question: Question): ChapterIdentit
     chapterKey: `${session.id}:main`,
     chapterTitle: fallback,
     chapterOrder: 0,
+    structure: 'single',
   }
 }
 
@@ -93,6 +114,8 @@ export function buildEnsureChapterPayload(session: Session, question: Question):
     chapterKey: chapter.chapterKey,
     chapterTitle: chapter.chapterTitle,
     chapterOrder: chapter.chapterOrder,
+    structure: chapter.structure,
+    ...(chapter.nodeId !== undefined ? { existingNodeId: chapter.nodeId } : {}),
   }
 }
 
@@ -121,5 +144,7 @@ export function buildChapterDeliveryPayload(args: {
     answer: answerText.slice(0, 200000),
     ...(answerHtml ? { answerHtml: answerHtml.slice(0, 500000) } : {}),
     mode: args.mode ?? 'auto',
+    structure: chapter.structure,
+    ...(chapter.nodeId !== undefined ? { existingNodeId: chapter.nodeId } : {}),
   }
 }

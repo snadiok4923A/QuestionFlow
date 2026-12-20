@@ -102,6 +102,42 @@ export interface PromptBlock {
   afterId: string | null
 }
 
+/** ThoughtFlow chapter attached to a question group. */
+export interface GroupChapter {
+  enabled: boolean
+  /** Chapter name without the number prefix, e.g. "Introduction". */
+  name?: string
+  /** Chapter number used for ordering and display. */
+  number?: number
+  /** Explicit notes chapter key; defaults to the group id. */
+  key?: string
+  /** Linked ThoughtFlow node id for an existing or created chapter. */
+  nodeId?: string | number
+  /** single = one chapter note; linked = chapter node with one child note per question. */
+  mode?: 'single' | 'linked'
+}
+
+/** One chapter inside a persisted multi-chapter run. */
+export interface ChapterRunChapter {
+  groupId: string
+  chapterKey: string
+  title: string
+  questionIds: string[]
+  status: 'pending' | 'running' | 'completed' | 'paused' | 'failed' | 'stopped'
+  saved: number
+  error?: string
+}
+
+/** Persisted chapter-wise progress for Start All Chapters. */
+export interface ChapterRunState {
+  id: string
+  status: 'running' | 'paused' | 'stopped' | 'completed' | 'failed'
+  currentChapter: number
+  chapters: ChapterRunChapter[]
+  updatedAt: string
+  error?: string
+}
+
 export interface QuestionGroup {
   id: string
   name: string
@@ -109,6 +145,8 @@ export interface QuestionGroup {
   prompt?: string
   format?: AnswerFormat
   answerMode: GroupAnswerMode
+  /** Present when this group is assigned as a ThoughtFlow chapter. */
+  chapter?: GroupChapter
 }
 
 export type DocKind = 'pdf' | 'docx' | 'txt' | 'text'
@@ -226,6 +264,8 @@ export interface Session {
   groups?: QuestionGroup[]
   /** Sequential instructions, in list order. Never part of the queue. */
   promptBlocks?: PromptBlock[]
+  /** Saved progress of the chapter-wise automation run. */
+  chapterRun?: ChapterRunState
   instructions: InstructionConfig
   activeQuestionId?: string
   /** Id of the question last inserted into the ChatGPT composer. */
@@ -261,8 +301,8 @@ export interface Toast {
   id: string
   kind: 'success' | 'error' | 'info'
   message: string
-  /** Optional inline action, such as Undo after a delete. */
-  action?: { id: 'undo-delete'; label: string }
+  /** Optional inline action, such as Undo after a delete or grouping change. */
+  action?: { id: 'undo-delete' | 'undo-grouping'; label: string }
 }
 
 export const DEFAULT_INSTRUCTIONS: InstructionConfig = {

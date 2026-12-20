@@ -20,6 +20,8 @@ import {
   Layers,
   List,
   ListChecks,
+  Pencil,
+  Play,
   Plus,
   RefreshCw,
   Scissors,
@@ -35,7 +37,9 @@ import { Button, Card, Chip, EmptyState, Input, Modal, Textarea } from './ui'
 import { QuestionCard } from './questions/QuestionCard'
 import { GroupCard } from './questions/GroupCard'
 import { PromptBlockCard, PromptSlot } from './questions/PromptBlock'
+import { InstructionPanel } from './questions/InstructionPanel'
 import { SearchResultsWindow } from './questions/SearchResultsWindow'
+import { chapterGroups } from '../lib/chapters'
 import { FormatPicker, PromptEditor } from './questions/PromptEditor'
 import { DocumentPreview } from './DocumentPreview'
 import {
@@ -159,6 +163,8 @@ export function QuestionsView() {
     addQuestionToGroup,
     updateGroup,
     deleteGroup,
+    startAllChapters,
+    pauseQueue,
     addPromptBlock,
     updatePromptBlock,
     deletePromptBlock,
@@ -171,7 +177,7 @@ export function QuestionsView() {
 
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
-  const [panel, setPanel] = useState<'search' | 'filter' | null>(null)
+  const [panel, setPanel] = useState<'search' | 'filter' | 'instruction' | null>(null)
   const [resultsOpen, setResultsOpen] = useState(false)
   const [revealId, setRevealId] = useState<string | null>(null)
   const [pulseId, setPulseId] = useState<string | null>(null)
@@ -244,6 +250,8 @@ export function QuestionsView() {
   const visibleSelected = useMemo(() => selectedInView(questions, filter), [questions, filter])
   const visibleSelectedIds = visibleSelected.map((q) => q.id)
   const visibleQuestionIds = useMemo(() => visibleIds(questions, filter), [questions, filter])
+  const assignedChapters = useMemo(() => (session ? chapterGroups(session) : []), [session])
+  const chapterRun = session?.chapterRun
   const duplicateCount = questions.filter((q) => q.duplicateOf).length
   const reviewCount = selected.filter((q) => q.needsReview).length
   const allFilteredSelected = filtered.length > 0 && filtered.every((q) => q.selected)
@@ -664,12 +672,33 @@ export function QuestionsView() {
             {visibleSelected.length} selected
             {filter !== 'all' ? ` of ${filtered.length} shown` : ''} · {reviewCount} to review
             {promptBlocks.length > 0 ? ` · ${promptBlocks.length} prompts` : ''}
+            {assignedChapters.length > 0
+              ? ` · ${assignedChapters.length} ${assignedChapters.length === 1 ? 'chapter' : 'chapters'}${
+                  chapterRun
+                    ? ` (${chapterRun.chapters.filter((chapter) => chapter.status === 'completed').length}/${chapterRun.chapters.length} done${chapterRun.status === 'running' ? ' · running' : chapterRun.status !== 'completed' ? ` · ${chapterRun.status}` : ''})`
+                    : ''
+                }`
+              : ''}
           </p>
         </div>
-        <Button size="sm" variant="primary" onClick={() => setView('queue')} disabled={!questions.length}>
-          Queue
-          <ArrowRight className="h-3.5 w-3.5" />
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {assignedChapters.length > 0 && (
+            <Button
+              size="sm"
+              variant="soft"
+              disabled={Boolean(session.running) || !assignedChapters.length}
+              onClick={() => startAllChapters()}
+              title="Process every assigned chapter in chapter order"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {chapterRun && chapterRun.status !== 'completed' ? 'Resume All Chapters' : 'Start All Chapters'}
+            </Button>
+          )}
+          <Button size="sm" variant="primary" onClick={() => setView('queue')} disabled={!questions.length}>
+            Queue
+            <ArrowRight className="h-3.5 w-3.5" />
+          </Button>
+        </div>
       </div>
 
       {questions.length === 0 ? (
@@ -762,6 +791,18 @@ export function QuestionsView() {
                 }}
               />
               <ToolButton
+                icon={<Pencil className="h-3.5 w-3.5" />}
+                label="Instruction"
+                active={panel === 'instruction'}
+                disabled={mode !== 'normal'}
+                onClick={() => {
+                  const opening = panel !== 'instruction'
+                  if (searchIsActive) deactivateSearch()
+                  setPanel(opening ? 'instruction' : null)
+                }}
+                title="Organize questions into groups and chapters with written instructions"
+              />
+              <ToolButton
                 icon={<Check className="h-3.5 w-3.5" />}
                 label="Review"
                 disabled={mode !== 'normal' || !selected.length}
@@ -820,7 +861,11 @@ export function QuestionsView() {
               />
             </div>
 
-            {panel && mode === 'normal' && (
+            {panel === 'instruction' && mode === 'normal' && (
+              <InstructionPanel open onClose={() => setPanel(null)} />
+            )}
+
+            {panel && panel !== 'instruction' && mode === 'normal' && (
               <div className="absolute left-[60px] top-0 z-30 w-64 space-y-2 rounded-xl border border-line bg-surface p-2.5 shadow-2xl animate-rise">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] uppercase tracking-wider text-ink-3">

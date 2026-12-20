@@ -14,7 +14,7 @@ import { ExportDialog } from './components/ExportDialog'
 import { ToastViewport } from './components/ui'
 
 export default function App() {
-  const { state, session, dismissToast, undoDelete } = useApp()
+  const { state, session, dismissToast, undoDelete, undoGrouping } = useApp()
   const [menuOpen, setMenuOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
 
@@ -76,6 +76,7 @@ export default function App() {
         dismiss={dismissToast}
         onAction={(action) => {
           if (action.id === 'undo-delete') undoDelete()
+          else if (action.id === 'undo-grouping') undoGrouping()
         }}
       />
     </div>

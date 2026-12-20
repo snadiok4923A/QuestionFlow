@@ -13,8 +13,11 @@ import {
   DEFAULT_SETTINGS,
   type AnswerFormat,
   type AppSettings,
+  type ChapterRunChapter,
+  type ChapterRunState,
   type DocInfo,
   type ExtractedQuestion,
+  type GroupChapter,
   type InstructionConfig,
   type PromptBlock,
   type Question,
@@ -50,9 +53,18 @@ import {
   fetchNotesStatus,
   ensureChapterNote,
   deliverChapterEntry,
+  listThoughtFlowChapters,
   type ExtensionInfo,
+  type ThoughtFlowChapterNode,
 } from '../lib/extension/bridge'
 import { buildChapterDeliveryPayload, buildEnsureChapterPayload } from '../lib/notes/chapterNotes'
+import {
+  chapterGroups,
+  chapterKeyFor,
+  chapterTitleFor,
+  nextChapterNumber,
+} from '../lib/chapters'
+import { applyInstructionPlan, planInstructions, type InstructionPlan } from '../lib/instructions/parser'
 
 interface ParseState {
   busy: boolean
@@ -150,9 +162,9 @@ export function sequenceInstructionFor(session: Session, question: Question): st
 }
 
 /** The prompt for one send. A group leader carries all of its group's questions. */
-export function promptForQuestion(session: Session, question: Question): string {
+export function promptForQuestion(session: Session, question: Question, single = false): string {
   const group = groupOf(session, question)
-  if (group && isGroupLeader(session, question)) {
+  if (!single && group && isGroupLeader(session, question)) {
     return buildGroupPrompt(
       group,
       groupMembers(session, group.id),
@@ -182,6 +194,75 @@ function coveredGroupIds(session: Session, question: Question): string[] {
  */
 const PRE_SEND_ERROR = /composer-|composer-not-ready|send-control|conversation-context-limit|conversation-turn-changed|empty-prompt|invalid-auto-request|another-answer-is-in-progress/i
 
+/** One-level undo record for the most recent instruction grouping change. */
+interface GroupingUndo {
+  sessionId: string
+  groups: QuestionGroup[]
+  questions: Array<{ id: string; groupId?: string }>
+  label: string
+}
+
+/** Chapter plan for Start All Chapters. */
+function buildChapterRun(session: Session, groupIds?: string[]): ChapterRunState | null {
+  const wanted = groupIds ? new Set(groupIds) : null
+  const groups = chapterGroups(session).filter((group) => !wanted || wanted.has(group.id))
+  const chapters: ChapterRunChapter[] = []
+  for (const group of groups) {
+    const members = session.questions.filter(
+      (q) => q.groupId === group.id && q.status !== 'completed' && q.status !== 'skipped',
+    )
+    if (!members.length) continue
+    chapters.push({
+      groupId: group.id,
+      chapterKey: chapterKeyFor(session.id, group),
+      title: chapterTitleFor(group),
+      questionIds: members.map((q) => q.id),
+      status: 'pending',
+      saved: 0,
+    })
+  }
+  if (!chapters.length) return null
+  return {
+    id: crypto.randomUUID(),
+    status: 'running',
+    currentChapter: 0,
+    chapters,
+    updatedAt: now(),
+  }
+}
+
+/** Recomputes chapter completion after one question finished. */
+function advanceChapterRun(
+  run: ChapterRunState,
+  session: Session | undefined,
+  completedId: string,
+): ChapterRunState {
+  const questions = session?.questions ?? []
+  const isDone = (id: string) => {
+    const question = questions.find((item) => item.id === id)
+    return !question || question.status === 'completed' || question.status === 'skipped'
+  }
+  const chapters: ChapterRunChapter[] = run.chapters.map((chapter) => {
+    if (!chapter.questionIds.includes(completedId)) return chapter
+    const saved = chapter.questionIds.filter(isDone).length
+    const complete = chapter.questionIds.every(isDone)
+    return {
+      ...chapter,
+      saved,
+      status: complete ? 'completed' : 'running',
+      error: undefined,
+    }
+  })
+  const nextIndex = chapters.findIndex((chapter) => chapter.status !== 'completed')
+  return {
+    ...run,
+    chapters,
+    currentChapter: nextIndex < 0 ? chapters.length : nextIndex,
+    status: nextIndex < 0 ? 'completed' : 'running',
+    updatedAt: now(),
+  }
+}
+
 interface AppState {
   ready: boolean
   sessions: Session[]
@@ -194,6 +275,8 @@ interface AppState {
   extension: ExtensionInfo
   /** One-level undo record for the most recent question deletion. */
   lastDelete: DeleteUndo | null
+  /** One-level undo record for the most recent instruction grouping change. */
+  lastGrouping: GroupingUndo | null
 }
 
 type Action =
@@ -219,6 +302,8 @@ type Action =
   | { type: 'parse'; parse: ParseState | null }
   | { type: 'extracting'; value: boolean }
   | { type: 'extension'; info: ExtensionInfo }
+  | { type: 'grouping:set'; undo: GroupingUndo | null }
+  | { type: 'grouping:undo' }
 
 const now = () => new Date().toISOString()
 
@@ -373,6 +458,37 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, extracting: action.value }
     case 'extension':
       return { ...state, extension: action.info }
+    case 'grouping:set':
+      return { ...state, lastGrouping: action.undo }
+    case 'grouping:undo': {
+      const undo = state.lastGrouping
+      if (!undo) return state
+      const session = state.sessions.find((item) => item.id === undo.sessionId)
+      if (!session) return { ...state, lastGrouping: null }
+      const previous = new Map(undo.questions.map((item) => [item.id, item.groupId]))
+      return {
+        ...state,
+        lastGrouping: null,
+        sessions: state.sessions.map((item) =>
+          item.id !== undo.sessionId
+            ? item
+            : {
+                ...item,
+                groups: undo.groups.map((group) => ({
+                  ...group,
+                  ...(group.chapter ? { chapter: { ...group.chapter } } : {}),
+                })),
+                questions: item.questions.map((question) => {
+                  if (!previous.has(question.id)) return question
+                  const groupId = previous.get(question.id)
+                  if (groupId === question.groupId) return question
+                  return { ...question, groupId }
+                }),
+                updatedAt: now(),
+              },
+        ),
+      }
+    }
     default:
       return state
   }
@@ -436,7 +552,13 @@ export interface AppContextValue {
   fillCurrent: () => void
   refreshExtension: () => void
   startQueue: () => void
-  startAutoQueue: () => void
+  startAutoQueue: (options?: { chapters?: 'all' | 'resume' | string[] }) => void
+  /** Starts every assigned chapter in chapter order. */
+  startAllChapters: () => void
+  /** Starts automation for one chapter group only. */
+  startChapterAutomation: (groupId: string) => void
+  /** Clears failed/interrupted rows of one chapter and starts it again. */
+  retryChapter: (groupId: string) => Promise<void>
   pauseQueue: () => void
   stopQueue: () => void
   skipQuestion: () => void
@@ -466,6 +588,22 @@ export interface AppContextValue {
   setFormatFor: (ids: string[], format?: AnswerFormat) => void
   setReviewFor: (ids: string[], needsReview: boolean) => void
   isRunning: () => boolean
+  /** Builds a preview plan for organization instructions without applying it. */
+  previewInstructions: (text: string) => InstructionPlan
+  /** Applies organization instructions and keeps one undo snapshot. */
+  applyInstructions: (text: string) => InstructionPlan
+  /** Restores the groups and memberships before the last instruction plan. */
+  undoGrouping: () => void
+  /** Creates, edits or removes a chapter on a group. Null removes the chapter link. */
+  setGroupChapter: (groupId: string, patch: Partial<GroupChapter> | null) => void
+  /** Removes the chapter link but keeps the group, questions, answers and notes. */
+  removeChapterLink: (groupId: string) => void
+  /** Creates one ThoughtFlow chapter node for this group and links it. */
+  createThoughtFlowChapter: (groupId: string) => Promise<{ ok: boolean; nodeId?: string | number; error?: string }>
+  /** Links an existing ThoughtFlow node as this group's chapter. */
+  linkThoughtFlowChapter: (groupId: string, node: { id: string | number; title?: string }) => Promise<{ ok: boolean; nodeId?: string | number; error?: string }>
+  /** Lists ThoughtFlow nodes that can be linked as a chapter. */
+  listThoughtFlowChapters: () => Promise<{ ok: boolean; nodes: ThoughtFlowChapterNode[]; error?: string }>
 }
 
 const AppContext = createContext<AppContextValue | null>(null)
@@ -482,6 +620,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     extracting: false,
     extension: { connection: 'checking', chatGptOpen: false, chatGptReady: false },
     lastDelete: null,
+    lastGrouping: null,
   }))
 
   const mirror = useRef(state)
@@ -527,6 +666,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
         running: false,
         autoMode: false,
         autoPendingId: undefined,
+        // A chapter run interrupted by reload shows as paused and can be resumed.
+        ...(session.chapterRun
+          ? {
+              chapterRun: {
+                ...session.chapterRun,
+                status: session.chapterRun.status === 'running' ? 'paused' as const : session.chapterRun.status,
+                chapters: session.chapterRun.chapters.map((chapter) =>
+                  chapter.status === 'running' ? { ...chapter, status: 'paused' as const } : chapter,
+                ),
+              },
+            }
+          : {}),
         // A tracked turn is kept for reconciliation, but it is shown as Paused so
         // the row never says Processing while no run is active. A legacy turn
         // without tracking stays failed, because a resend could duplicate an answer.
@@ -1428,20 +1579,60 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // One explicit Auto Start approves the selected prompts as they exist now.
   // Reply text is read only when the StudyFlow notes option is ON.
-  const startAutoQueue = useCallback(() => {
+  const startAutoQueue = useCallback((options?: { chapters?: 'all' | 'resume' | string[] }) => {
     const current = currentSession()
     if (!current) return
     const existing = autoRun.current
     if (existing) {
       if (existing.sessionId === current.id && existing.paused && !existing.stopped) {
         existing.paused = false
-        patchSession({running:true},current.id)
+        const resumed = current.chapterRun && current.chapterRun.status !== 'completed'
+          ? { ...current.chapterRun, status: 'running' as const, updatedAt: now() }
+          : undefined
+        patchSession({ running: true, ...(resumed ? { chapterRun: resumed } : {}) }, current.id)
       }
       return
     }
     if (current.running || fillInFlight.current) return
-    const selected = selectedQuestions(current.questions).filter(q => !['completed','skipped'].includes(q.status))
-    if (!selected.length) { toast('info','No pending questions.'); return }
+    const chapterRequest = options?.chapters
+    const chapterMode = chapterRequest !== undefined
+    let chapterRun: ChapterRunState | undefined
+    if (chapterMode) {
+      if (chapterRequest === 'resume' && current.chapterRun) {
+        const groupIdsNow = new Set(current.questions.map((q) => q.groupId).filter(Boolean))
+        const chapters = current.chapterRun.chapters
+          .filter((item) => groupIdsNow.has(item.groupId))
+          .map((item) => ({
+            ...item,
+            questionIds: item.questionIds.filter((id) => current.questions.some((q) => q.id === id)),
+          }))
+          .filter((item) => item.questionIds.length > 0)
+        if (chapters.some((item) => item.status !== 'completed')) {
+          chapterRun = {
+            ...current.chapterRun,
+            status: 'running',
+            updatedAt: now(),
+            chapters: chapters.map((chapter) =>
+              chapter.status === 'completed' || chapter.status === 'pending'
+                ? chapter
+                : { ...chapter, status: 'pending' as const },
+            ),
+          }
+        }
+      }
+      if (!chapterRun) {
+        const groupIds = Array.isArray(chapterRequest) ? chapterRequest : undefined
+        const built = buildChapterRun(current, groupIds)
+        if (!built) {
+          toast('info', groupIds?.length ? 'No pending questions in this chapter.' : 'Assign at least one chapter to a group first.')
+          return
+        }
+        chapterRun = built
+      }
+    } else {
+      const selected = selectedQuestions(current.questions).filter(q => !['completed','skipped'].includes(q.status))
+      if (!selected.length) { toast('info','No pending questions.'); return }
+    }
     if (mirror.current.extension.connection !== 'connected') {
       // Probe once more before giving up: the page may have opened before the
       // extension bridge finished loading. No prompt is sent without a click.
@@ -1456,7 +1647,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       })
       return
     }
-    const run = {sessionId:current.id,paused:false,stopped:false}
+    const singleMode = chapterMode
+    if (chapterRun) patchSession({ chapterRun }, current.id)
+    const run = {sessionId:current.id,paused:false,stopped:false,single:singleMode}
     const runId = crypto.randomUUID()
     const sleep = (ms:number) => new Promise<void>(resolve => window.setTimeout(resolve,ms))
     // A fresh chat can take a moment to show its editor. A bounded readiness
@@ -1474,8 +1667,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (run.stopped || currentSession()?.id !== run.sessionId) return attempt
         const current = currentSession()
         const question = current?.questions.find(q => q.id === payload.questionId)
-        if (!current || !question?.selected || question.status !== 'processing' ||
-            promptForQuestion(current, question) !== payload.prompt) return attempt
+        if (!current || !question || (!singleMode && !question.selected) || question.status !== 'processing' ||
+            promptForQuestion(current, question, singleMode) !== payload.prompt) return attempt
         attempt = await submitAutomaticTurn(payload)
       }
       return attempt
@@ -1489,33 +1682,116 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // True when the loop already recorded the reason for this question.
       let marked = false
       let stage = 'start'
+      let runFailed = false
+      let runError = ''
       try {
         // Reconcile before the first send so a finished answer is not resent.
         stage = 'reconcile'
         const blocked = await reconcileAutomatic(run.sessionId, runId)
         if (blocked) throw new Error(blocked)
         const open = currentSession()
-        // Only clearly pending questions are sent. A paused or failed question
-        // stays out of the run until the user resolves it.
-        const openQueue = open ? selectedQuestions(open.questions) : []
+        // Catch up chapters whose questions were finished by hand between runs.
+        if (chapterMode && chapterRun && open) {
+          let changed = false
+          const chapters = chapterRun.chapters.map((chapter) => {
+            const isDone = (id: string) => {
+              const question = open.questions.find((item) => item.id === id)
+              return !question || question.status === 'completed' || question.status === 'skipped'
+            }
+            const saved = chapter.questionIds.filter(isDone).length
+            const complete = chapter.questionIds.every(isDone)
+            if ((complete && chapter.status !== 'completed') || saved !== chapter.saved) {
+              changed = true
+              return {
+                ...chapter,
+                saved,
+                status: complete ? 'completed' as const : chapter.status === 'completed' ? 'pending' as const : chapter.status,
+                error: complete ? undefined : chapter.error,
+              }
+            }
+            return chapter
+          })
+          if (changed) {
+            const nextIndex = chapters.findIndex((chapter) => chapter.status !== 'completed')
+            chapterRun = {
+              ...chapterRun,
+              chapters,
+              currentChapter: nextIndex < 0 ? chapters.length : Math.max(0, nextIndex),
+              updatedAt: now(),
+            }
+            patchSession({ chapterRun }, run.sessionId)
+          }
+        }
         // A question flagged for review is never sent by the automatic queue.
         // The user clears the amber warning first, so a link, header or OCR
         // fragment cannot become a prompt on its own.
-        const held = openQueue.filter(q => q.status === 'pending' && q.needsReview)
-        // A group is sent once, through its leader. Its other questions are covered
-        // by the same answer and are not planned again.
-        const planned = openQueue
-          .filter(q => q.status === 'pending' && !q.needsReview && !(open && isGroupFollower(open, q)))
-          .map(q => ({id:q.id,prompt:open ? promptForQuestion(open, q) : buildQuestionPrompt(q,current.instructions)}))
+        let held: Question[] = []
+        let planned: Array<{ id: string; prompt: string }> = []
+        if (chapterMode && chapterRun && open) {
+          // Chapter mode sends each question on its own, in chapter order.
+          for (const chapter of chapterRun.chapters) {
+            if (chapter.status === 'completed') continue
+            for (const id of chapter.questionIds) {
+              const q = open.questions.find((item) => item.id === id)
+              if (!q) continue
+              if (q.needsReview) { if (q.status === 'pending') held.push(q); continue }
+              if (q.status !== 'pending') continue
+              planned.push({ id, prompt: promptForQuestion(open, q, true) })
+            }
+          }
+        } else {
+          // Only clearly pending questions are sent. A paused or failed question
+          // stays out of the run until the user resolves it.
+          const openQueue = open ? selectedQuestions(open.questions) : []
+          held = openQueue.filter(q => q.status === 'pending' && q.needsReview)
+          // A group is sent once, through its leader. Its other questions are covered
+          // by the same answer and are not planned again.
+          planned = openQueue
+            .filter(q => q.status === 'pending' && !q.needsReview && !(open && isGroupFollower(open, q)))
+            .map(q => ({id:q.id,prompt:open ? promptForQuestion(open, q) : buildQuestionPrompt(q,current.instructions)}))
+        }
         if (held.length) toast('info',`${held.length} question(s) are held for review and stay out of this run. Clear their amber warning on the Questions page when they are ready.`)
-        if (!planned.length) { toast('info','No pending questions.'); return }
+        if (!planned.length) {
+          if (chapterMode && chapterRun && open) {
+            const unfinished = chapterRun.chapters.some((chapter) =>
+              chapter.status !== 'completed' &&
+              chapter.questionIds.some((id) => {
+                const q = open.questions.find((item) => item.id === id)
+                return Boolean(q && q.status !== 'completed' && q.status !== 'skipped')
+              }),
+            )
+            if (!unfinished) {
+              patchSession({ chapterRun: { ...chapterRun, status: 'completed', currentChapter: chapterRun.chapters.length, updatedAt: now() } }, run.sessionId)
+              toast('success', 'All assigned chapters are complete.')
+            } else {
+              toast('info', 'No pending questions. Resolve paused or failed rows to continue the chapter run.')
+            }
+          } else {
+            toast('info','No pending questions.')
+          }
+          return
+        }
         for (const item of planned) {
           while (run.paused && !run.stopped && currentSession()?.id === run.sessionId) await sleep(250)
           if (run.stopped || currentSession()?.id !== run.sessionId) break
           const latest = currentSession()
           const q = latest?.questions.find(x => x.id === item.id)
-          if (!latest || !q?.selected || q.status !== 'pending' || promptForQuestion(latest, q) !== item.prompt) {
+          if (!latest || !q || (!chapterMode && !q.selected) || q.status !== 'pending' || promptForQuestion(latest, q, chapterMode) !== item.prompt) {
             throw new Error('A question was deleted, excluded or edited during the run. Start again after reviewing the queue.')
+          }
+          if (chapterMode && chapterRun) {
+            const chapterIndex = chapterRun.chapters.findIndex((chapter) => chapter.questionIds.includes(item.id))
+            if (chapterIndex >= 0 && (chapterRun.currentChapter !== chapterIndex || chapterRun.chapters[chapterIndex].status !== 'running')) {
+              chapterRun = {
+                ...chapterRun,
+                currentChapter: chapterIndex,
+                updatedAt: now(),
+                chapters: chapterRun.chapters.map((chapter, index) =>
+                  index === chapterIndex ? { ...chapter, status: 'running' as const } : chapter,
+                ),
+              }
+              patchSession({ chapterRun }, run.sessionId)
+            }
           }
           pendingId = item.id
           stage = 'prepare ' + item.id
@@ -1628,24 +1904,39 @@ export function AppProvider({ children }: { children: ReactNode }) {
           console.info('[QF] queue: answer completed, advancing', item.id)
           dispatch({type:'question:patch',sessionId:run.sessionId,id:item.id,
             patch:{status:'completed',answeredAt:now(),error:undefined,auto:undefined}})
-          // The group answer covers every question in the group.
-          const finishedSession = currentSession()
-          const finishedQuestion = finishedSession?.questions.find(x => x.id === item.id)
-          if (finishedSession && finishedQuestion) {
-            for (const covered of coveredGroupIds(finishedSession, finishedQuestion)) {
-              dispatch({type:'question:patch',sessionId:run.sessionId,id:covered,
-                patch:{status:'completed',answeredAt:now(),error:undefined,auto:undefined}})
+          if (!chapterMode) {
+            // The group answer covers every question in the group.
+            const finishedSession = currentSession()
+            const finishedQuestion = finishedSession?.questions.find(x => x.id === item.id)
+            if (finishedSession && finishedQuestion) {
+              for (const covered of coveredGroupIds(finishedSession, finishedQuestion)) {
+                dispatch({type:'question:patch',sessionId:run.sessionId,id:covered,
+                  patch:{status:'completed',answeredAt:now(),error:undefined,auto:undefined}})
+              }
+            }
+          } else if (chapterRun) {
+            chapterRun = advanceChapterRun(chapterRun, mirror.current.sessions.find(s => s.id === run.sessionId), item.id)
+            patchSession({ chapterRun }, run.sessionId)
+            if (chapterRun.status === 'completed') {
+              await saveSessions(mirror.current.sessions)
+              break
             }
           }
           patchSession({autoPendingId:undefined},run.sessionId)
           pendingId = undefined
           await saveSessions(mirror.current.sessions)
         }
-        toast('info',run.stopped ? 'Automatic queue stopped; no further prompt was sent.' :
-          currentSession()?.id !== run.sessionId ? 'Automatic queue ended after switching sessions.' :
-          run.paused ? 'Paused before submitting; use Auto Start to continue.' : 'Automatic run ended.')
+        if (chapterMode && chapterRun?.status === 'completed') {
+          toast('success', 'All assigned chapters are complete.')
+        } else {
+          toast('info',run.stopped ? 'Automatic queue stopped; no further prompt was sent.' :
+            currentSession()?.id !== run.sessionId ? 'Automatic queue ended after switching sessions.' :
+            run.paused ? 'Paused before submitting; use Auto Resume to continue.' : 'Automatic run ended.')
+        }
       } catch (error) {
+        runFailed = true
         const detail = error instanceof Error ? error.message : String(error)
+        runError = automaticErrorText(detail)
         console.warn('[QF] queue: stopped at stage', stage, '-', detail)
         if (pendingId && !marked) {
           // A prompt that never reached ChatGPT keeps no tracking token, so the next
@@ -1671,6 +1962,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
               ? {status:'paused',error:'The automatic run stopped while this question was in progress. Check ChatGPT, then choose Answered, Skip or Retry.'}
               : {status:'pending',error:'The automatic run stopped before this question was sent.'}})
         }
+        const endedRun = mirror.current.sessions.find(s => s.id === run.sessionId)?.chapterRun
+        if (chapterMode && endedRun && endedRun.status !== 'completed') {
+          const fallbackStatus: ChapterRunState['status'] = run.stopped ? 'stopped' : run.paused ? 'paused' : runFailed ? 'failed' : endedRun.status
+          const chapterStatus: ChapterRunChapter['status'] = fallbackStatus === 'failed' ? 'failed' : fallbackStatus === 'paused' ? 'paused' : fallbackStatus === 'stopped' ? 'stopped' : 'running'
+          patchSession({
+            chapterRun: {
+              ...endedRun,
+              status: fallbackStatus,
+              ...(runFailed && runError ? { error: runError } : {}),
+              updatedAt: now(),
+              chapters: endedRun.chapters.map((chapter) =>
+                chapter.status === 'running' ? { ...chapter, status: chapterStatus } : chapter,
+              ),
+            },
+          }, run.sessionId)
+        }
         autoRun.current = null
         fillInFlight.current = false
         await saveSessions(mirror.current.sessions).catch(() => undefined)
@@ -1678,12 +1985,127 @@ export function AppProvider({ children }: { children: ReactNode }) {
     })()
   }, [currentSession, dispatch, patchSession, saveAnswerToThoughtFlow, toast])
 
+  /** Starts every assigned chapter in chapter order, resuming when possible. */
+  const startAllChapters = useCallback(() => {
+    const current = currentSession()
+    if (!current) return
+    const assigned = chapterGroups(current)
+    if (!assigned.length) {
+      toast('info', 'Assign at least one chapter to a group first.')
+      return
+    }
+    const hasWork = assigned.some((group) =>
+      current.questions.some((q) => q.groupId === group.id && q.status !== 'completed' && q.status !== 'skipped'),
+    )
+    if (!hasWork) {
+      toast('info', 'All assigned chapters are complete.')
+      return
+    }
+    const existingRun = current.chapterRun
+    const unfinished = existingRun && existingRun.status !== 'completed' &&
+      existingRun.chapters.some((chapter) =>
+        chapter.status !== 'completed' && chapter.questionIds.some((id) => {
+          const q = current.questions.find((item) => item.id === id)
+          return Boolean(q && q.status !== 'completed' && q.status !== 'skipped')
+        }),
+      )
+    startAutoQueue({ chapters: unfinished ? 'resume' : 'all' })
+  }, [currentSession, startAutoQueue, toast])
+
+  /** Starts automation for one chapter group only. */
+  const startChapterAutomation = useCallback((groupId: string) => {
+    const current = currentSession()
+    if (!current) return
+    if (current.autoMode) {
+      toast('info', 'An automatic run is paused or active. Use Resume or Stop before starting one chapter.')
+      return
+    }
+    const group = (current.groups ?? []).find((item) => item.id === groupId)
+    if (!group?.chapter?.enabled) {
+      toast('info', 'Set this group as a chapter first.')
+      return
+    }
+    const questions = current.questions.filter((q) => q.groupId === groupId && q.status !== 'completed' && q.status !== 'skipped')
+    if (!questions.length) {
+      toast('info', 'No pending questions in this chapter.')
+      return
+    }
+    startAutoQueue({ chapters: [groupId] })
+  }, [currentSession, startAutoQueue, toast])
+
+  /** Resets failed or interrupted rows in one chapter and starts it again. */
+  const retryChapter = useCallback(async (groupId: string) => {
+    const current = currentSession()
+    if (!current) return
+    if (autoRun.current || current.running || fillInFlight.current) {
+      toast('info', 'Pause or stop the current run before retrying a chapter.')
+      return
+    }
+    const group = (current.groups ?? []).find((item) => item.id === groupId)
+    if (!group?.chapter?.enabled) {
+      toast('info', 'Set this group as a chapter first.')
+      return
+    }
+    const members = current.questions.filter((q) => q.groupId === groupId)
+    const interrupted = members.filter((q) => ['failed', 'paused', 'processing'].includes(q.status))
+    for (const question of interrupted) {
+      if (!question.auto?.token) continue
+      const released = await releaseAutomaticTurn({
+        runId: question.auto.runId,
+        token: question.auto.token,
+        sessionId: current.id,
+        questionId: question.id,
+        ...(typeof question.auto.tabId === 'number' ? { tabId: question.auto.tabId } : {}),
+      })
+      if (!released.ok) {
+        toast('error', 'ChatGPT is still answering one of these questions. Wait, then retry the chapter.')
+        return
+      }
+    }
+    const ids = new Set(interrupted.map((q) => q.id))
+    if (ids.size) {
+      patchSession({
+        questions: members.length
+          ? current.questions.map((q) => ids.has(q.id)
+              ? { ...q, status: 'pending' as QuestionStatus, error: undefined, answeredAt: undefined, auto: undefined }
+              : q)
+          : current.questions,
+        chapterRun: current.chapterRun
+          ? {
+              ...current.chapterRun,
+              status: 'stopped',
+              currentChapter: Math.max(0, current.chapterRun.chapters.findIndex((chapter) => chapter.groupId === groupId)),
+              updatedAt: now(),
+              chapters: current.chapterRun.chapters.map((chapter) =>
+                chapter.groupId === groupId
+                  ? { ...chapter, status: 'pending' as const, error: undefined }
+                  : chapter,
+              ),
+            }
+          : undefined,
+      }, current.id)
+      await saveSessions(mirror.current.sessions).catch(() => undefined)
+    }
+    startAutoQueue({ chapters: [groupId] })
+  }, [currentSession, fillInFlight, patchSession, startAutoQueue, toast])
+
   const pauseQueue = useCallback(() => {
     const current = currentSession()
     if (!current) return
     if (autoRun.current?.sessionId === current.id) {
       autoRun.current.paused = true
-      patchSession({running:false},current.id)
+      const chapterRun = current.chapterRun && current.chapterRun.status !== 'completed'
+        ? {
+            ...current.chapterRun,
+            status: 'paused' as const,
+            updatedAt: now(),
+            chapters: current.chapterRun.chapters.map((chapter) =>
+              chapter.status === 'running' ? { ...chapter, status: 'paused' as const } : chapter,
+            ),
+          }
+        : undefined
+      patchSession({ running: false, ...(chapterRun ? { chapterRun } : {}) }, current.id)
+      void saveSessions(mirror.current.sessions).catch(() => undefined)
       toast('info','Automatic queue paused. The current answer may finish; no next question will be sent until Auto Resume.')
       return
     }
@@ -2101,6 +2523,195 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [currentSession, dispatch],
   )
 
+  /** Builds an instruction preview plan without changing the session. */
+  const previewInstructions = useCallback(
+    (text: string): InstructionPlan => {
+      const current = currentSession()
+      if (!current) {
+        return {
+          text, hasChanges: false,
+          preview: [{ kind: 'noop', text: 'Open a session first.' }],
+          warnings: [], errors: [], opCount: 0, result: null,
+        }
+      }
+      const selectedIds = current.questions.filter((q) => q.selected).map((q) => q.id)
+      return planInstructions(current, text, selectedIds)
+    },
+    [currentSession],
+  )
+
+  /** Applies one instruction submission and keeps a single undo snapshot. */
+  const applyInstructions = useCallback(
+    (text: string): InstructionPlan => {
+      const current = currentSession()
+      if (!current) {
+        return {
+          text, hasChanges: false,
+          preview: [{ kind: 'noop', text: 'Open a session first.' }],
+          warnings: [], errors: [], opCount: 0, result: null,
+        }
+      }
+      const selectedIds = current.questions.filter((q) => q.selected).map((q) => q.id)
+      const plan = planInstructions(current, text, selectedIds)
+      if (!plan.hasChanges || !plan.result) {
+        const message = plan.errors[0] || plan.warnings[0] || 'No changes to apply.'
+        toast(plan.errors.length ? 'error' : 'info', message)
+        return plan
+      }
+      const undo: GroupingUndo = {
+        sessionId: current.id,
+        groups: (current.groups ?? []).map((group) => ({
+          ...group,
+          ...(group.chapter ? { chapter: { ...group.chapter } } : {}),
+        })),
+        questions: current.questions.map((q) => ({ id: q.id, groupId: q.groupId })),
+        label: text.slice(0, 200),
+      }
+      const next = applyInstructionPlan(current, plan)
+      dispatch({ type: 'grouping:set', undo })
+      patchSession({ groups: next.groups, questions: next.questions }, current.id)
+      toast(
+        'success',
+        `${plan.opCount} ${plan.opCount === 1 ? 'change' : 'changes'} applied.`,
+        { id: 'undo-grouping', label: 'Undo' },
+      )
+      return plan
+    },
+    [currentSession, dispatch, patchSession, toast],
+  )
+
+  const undoGrouping = useCallback(() => {
+    const undo = mirror.current.lastGrouping
+    if (!undo) return
+    dispatch({ type: 'grouping:undo' })
+    toast('info', 'Grouping changes undone.')
+  }, [dispatch, toast])
+
+  /** Enables, edits or removes the chapter attached to one group. */
+  const setGroupChapter = useCallback(
+    (groupId: string, patch: Partial<GroupChapter> | null) => {
+      const current = currentSession()
+      if (!current) return
+      const groups = (current.groups ?? []).map((group) => {
+        if (group.id !== groupId) return group
+        if (patch === null) {
+          const { chapter: _removed, ...rest } = group
+          return rest
+        }
+        const base: GroupChapter = group.chapter ?? {
+          enabled: true,
+          number: nextChapterNumber(current.groups ?? []),
+          mode: 'single',
+        }
+        const next: GroupChapter = { ...base, ...patch }
+        if (!next.enabled) {
+          const { chapter: _removed, ...rest } = group
+          return rest
+        }
+        return { ...group, chapter: next }
+      })
+      patchSession({ groups }, current.id)
+    },
+    [currentSession, patchSession],
+  )
+
+  const removeChapterLink = useCallback(
+    (groupId: string) => {
+      const current = currentSession()
+      if (!current) return
+      const group = (current.groups ?? []).find((item) => item.id === groupId)
+      if (!group) return
+      setGroupChapter(groupId, null)
+      toast('info', 'Chapter link removed. Questions, answers and ThoughtFlow notes stay in place.')
+    },
+    [currentSession, setGroupChapter, toast],
+  )
+
+  const ensureGroupChapterNode = useCallback(async (
+    groupId: string,
+    options?: { existingNodeId?: string | number; newChapter?: boolean },
+  ): Promise<{ ok: boolean; nodeId?: string | number; error?: string }> => {
+    const current = currentSession()
+    if (!current) return { ok: false, error: 'no-session' }
+    const group = (current.groups ?? []).find((item) => item.id === groupId)
+    if (!group) return { ok: false, error: 'group-not-found' }
+    const members = current.questions.filter((q) => q.groupId === groupId)
+    if (!members.length) return { ok: false, error: 'empty-group' }
+    const base: GroupChapter = group.chapter ?? {
+      enabled: true,
+      number: nextChapterNumber(current.groups ?? []),
+      mode: 'single',
+    }
+    const chapter: GroupChapter = {
+      ...base,
+      enabled: true,
+      ...(options?.existingNodeId !== undefined ? { nodeId: options.existingNodeId } : {}),
+      ...(options?.newChapter ? { nodeId: undefined, key: undefined } : {}),
+    }
+    const patched = { ...group, chapter }
+    const previewSession: Session = {
+      ...current,
+      groups: (current.groups ?? []).map((item) => (item.id === groupId ? patched : item)),
+    }
+    const representative = previewSession.questions.find((q) => q.groupId === groupId)!
+    const payload = buildEnsureChapterPayload(previewSession, representative)
+    const ack = await ensureChapterNote(payload)
+    if (!ack.ok) {
+      return { ok: false, error: ack.reason || ack.error || 'chapter-not-created' }
+    }
+    const nodeId = ack.nodeId ?? chapter.nodeId
+    const latest = currentSession()
+    if (!latest) return { ok: false, error: 'session-changed' }
+    const finalChapter: GroupChapter = {
+      ...chapter,
+      ...(nodeId !== undefined && nodeId !== null ? { nodeId } : {}),
+      key: chapter.key || payload.chapterKey,
+    }
+    patchSession({
+      groups: (latest.groups ?? []).map((item) =>
+        item.id === groupId ? { ...item, chapter: finalChapter } : item,
+      ),
+    }, current.id)
+    return { ok: true, nodeId }
+  }, [currentSession, patchSession])
+
+  const createThoughtFlowChapter = useCallback(
+    async (groupId: string) => {
+      const result = await ensureGroupChapterNode(groupId, { newChapter: true })
+      if (!result.ok) {
+        toast('error', result.error === 'no-thoughtflow-tab'
+          ? 'Open ThoughtFlow in a tab with a board to create the chapter.'
+          : `Chapter was not created (${result.error || 'unavailable'}).`)
+        return result
+      }
+      toast('success', 'ThoughtFlow chapter created and linked.')
+      return result
+    },
+    [ensureGroupChapterNode, toast],
+  )
+
+  const linkThoughtFlowChapter = useCallback(
+    async (groupId: string, node: { id: string | number; title?: string }) => {
+      const current = currentSession()
+      const group = (current?.groups ?? []).find((item) => item.id === groupId)
+      const result = await ensureGroupChapterNode(groupId, { existingNodeId: node.id })
+      if (!result.ok) {
+        toast('error', result.error === 'no-thoughtflow-tab'
+          ? 'Open ThoughtFlow in a tab with a board to link the chapter.'
+          : `Chapter was not linked (${result.error || 'unavailable'}).`)
+        return result
+      }
+      if (group && node.title && !group.chapter?.name) {
+        setGroupChapter(groupId, { name: node.title })
+      }
+      toast('success', 'ThoughtFlow chapter linked.')
+      return result
+    },
+    [currentSession, ensureGroupChapterNode, setGroupChapter, toast],
+  )
+
+  const listThoughtFlowChapterNodes = useCallback(async () => listThoughtFlowChapters(), [])
+
   const setPromptFor = useCallback(
     (ids: string[], prompt: string) => {
       const current = currentSession()
@@ -2290,6 +2901,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setFormatFor,
       setReviewFor,
       isRunning,
+      previewInstructions,
+      applyInstructions,
+      undoGrouping,
+      setGroupChapter,
+      removeChapterLink,
+      createThoughtFlowChapter,
+      linkThoughtFlowChapter,
+      listThoughtFlowChapters: listThoughtFlowChapterNodes,
+      startAllChapters,
+      startChapterAutomation,
+      retryChapter,
     }),
     [
       state,
@@ -2358,6 +2980,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setFormatFor,
       setReviewFor,
       isRunning,
+      previewInstructions,
+      applyInstructions,
+      undoGrouping,
+      setGroupChapter,
+      removeChapterLink,
+      createThoughtFlowChapter,
+      linkThoughtFlowChapter,
+      listThoughtFlowChapterNodes,
+      startAllChapters,
+      startChapterAutomation,
+      retryChapter,
     ],
   )
 

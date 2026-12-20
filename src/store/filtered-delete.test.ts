@@ -24,6 +24,11 @@ vi.mock('../lib/extension/bridge', () => ({
   openNewChat: vi.fn(),
   releaseAutomaticTurn: vi.fn(async () => ({ ok: true })),
   onExtensionLost: vi.fn(() => () => undefined),
+  readTurnAnswer: vi.fn(async () => ({ ok: false, error: 'answer-unavailable' })),
+  fetchNotesStatus: vi.fn(async () => ({ ok: false, ready: false, error: 'no-thoughtflow-tab' })),
+  ensureChapterNote: vi.fn(async () => ({ ok: false, error: 'no-thoughtflow-tab' })),
+  deliverChapterEntry: vi.fn(async () => ({ ok: false, error: 'no-thoughtflow-tab' })),
+  listThoughtFlowChapters: vi.fn(async () => ({ ok: false, nodes: [] })),
 }))
 
 let app: AppContextValue

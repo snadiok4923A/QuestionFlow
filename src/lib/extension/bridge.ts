@@ -313,3 +313,16 @@ export async function deliverChapterEntry(payload: unknown): Promise<NoteAck> {
   return await request<NoteAck>('notes-deliver', payload, 16000) ??
     { ok: false, error: 'notes-unreachable' }
 }
+
+export interface ThoughtFlowChapterNode {
+  id: string | number
+  title: string
+  parentId: string | number | null
+  hasChildren?: boolean
+}
+/** Lists existing ThoughtFlow nodes that can be linked as a chapter. */
+export async function listThoughtFlowChapters(): Promise<{ ok: boolean; nodes: ThoughtFlowChapterNode[]; error?: string }> {
+  const result = await request<{ ok: boolean; nodes?: ThoughtFlowChapterNode[]; error?: string; reason?: string }>('notes-list-chapters', undefined, 6000)
+  if (!result) return { ok: false, nodes: [], error: 'notes-unreachable' }
+  return { ok: Boolean(result.ok), nodes: Array.isArray(result.nodes) ? result.nodes : [], error: result.error || result.reason }
+}

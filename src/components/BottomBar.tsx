@@ -83,7 +83,7 @@ export function BottomBar() {
               size="sm"
               data-qf-auto-start="true"
               disabled={!hasQuestions || running}
-              onClick={startAutoQueue}
+              onClick={() => startAutoQueue()}
               title="Send reviewed questions in order; stop if completion is uncertain"
             >
               <Play className="h-3.5 w-3.5" />

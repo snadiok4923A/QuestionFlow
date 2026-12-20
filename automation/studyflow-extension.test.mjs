@@ -87,9 +87,11 @@ async function qfWorld(url, version = '2.0.0') {
   }))
   ask('r1', 'notes-status')
   ask('r2', 'auto-answer', { token: 't', sessionId: 's', questionId: 'q' })
+  ask('r3', 'notes-list-chapters')
   await new Promise((r) => setTimeout(r, 30))
   assert.ok(sent.some((m) => m.type === 'QF_NOTES_STATUS'))
   assert.ok(sent.some((m) => m.type === 'QF_READ_ANSWER'))
+  assert.ok(sent.some((m) => m.type === 'QF_NOTES_LIST'))
 }
 
 {
@@ -194,6 +196,7 @@ function backgroundWorld() {
     sendToTabWithTimeout: async (tabId, message) => {
       calls.push({ kind: 'tab', tabId, message })
       if (message.type === 'TF_NOTES_PING') return { received: true, ok: true, hasBoard: true, boardTitle: 'Bio' }
+      if (message.type === 'TF_NOTES_LIST') return { received: true, ok: true, nodes: [{ id: 'node-1', title: 'Chapter 1', parentId: null }] }
       return { received: true, ok: true, action: 'appended', chapterKey: message.payload?.chapterKey, nodeId: 'node-9', entryCount: 2 }
     },
     chrome: {
@@ -261,6 +264,12 @@ function backgroundWorld() {
   const relay = world.calls.find((c) => c.kind === 'tab' && c.message.type === 'TF_NOTES_DELIVER')
   assert.equal(relay.tabId, 3)
   assert.equal(relay.message.payload.chapterKey, 'c1')
+
+  const listed = await world.send({ type: 'QF_NOTES_LIST' }, { url: 'https://snadiok4923a.github.io/QuestionFlow/', frameId: 0 })
+  assert.equal(listed.ok, true)
+  assert.equal(listed.nodes[0].title, 'Chapter 1')
+  const listRequest = world.calls.find((c) => c.kind === 'tab' && c.message.type === 'TF_NOTES_LIST')
+  assert.equal(listRequest.tabId, 3)
 
   const answer = await world.send(
     { type: 'QF_READ_ANSWER', payload: { sessionId: 's', questionId: 'q', token: 't' } },
